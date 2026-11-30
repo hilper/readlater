@@ -251,8 +251,10 @@ var TABS = [["shelf","書架"],["graveyard","墓地"],["notes","收穫"],["me","
 var LS_KEY = "readlater-shelf-v1";
 
 var SYNC_KEY = "readlater-sync-v1";
+var SHARE_ADD_KEY = "readlater-share-add", SHARE_ADD_NOTICE = "登入後會接著存入剛才分享的連結";
 var state, demo = false, client = null, loading = false, sync = null;
 var authBusy = false, authError = "", authNotice = "", authEmail = "";
+var sharedAdd = "";
 
 function esc(s){return String(s == null ? "" : s).replace(/[&<>"']/g, function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];});}
 function uid(){return Date.now().toString(36) + Math.random().toString(36).slice(2,7);}
@@ -690,7 +692,9 @@ async function runSync(current){
       pulledForReplacement = current.replacement;
       var remote = await pull(current);
       if(current !== sync || current.paused) return;
+      var initial = current.initial;
       applyRemote(current, remote);
+      if(initial && sharedAdd) render();
       // A replacement made during this pull needs its own fresh version.
       if(current.replacement && current.replacement !== pulledForReplacement) continue;
     }
@@ -758,6 +762,14 @@ function setSession(session){
     if(pendingAdd){
       pendingAdd.form.querySelector("#add-pdf").disabled = false;
       pendingAdd.form.querySelector("#add-pdf-login").hidden = true;
+    }
+    if(sharedAdd){
+      var current = sync;
+      setTimeout(function(){
+        if(!sharedAdd || sync !== current) return;
+        current.shareAddTimedOut = true;
+        render();
+      }, 5000);
     }
     flush(sync);
   }
@@ -938,6 +950,7 @@ function viewAccount(){
       '<div class="row"><button class="btn" type="button" data-act="open-signout"' + disabled + '>登出</button></div></section>';
   }
   return heading + '<p class="lead">登入後，手機和電腦會看到同一份資料。</p>' +
+    (!loading && sharedAdd ? '<p class="lead" role="status">' + SHARE_ADD_NOTICE + '</p>' : '') +
     '<form id="f-auth" class="panel" style="padding:0;border:0" novalidate>' +
     '<div><label for="auth-email">Email</label><input id="auth-email" name="email" type="text" inputmode="email" autocapitalize="none" autocomplete="email" value="' + esc(authEmail) + '"' + disabled + '></div>' +
     '<div><label for="auth-password">密碼</label><input id="auth-password" name="password" type="password" autocomplete="current-password"' + disabled + '></div>' +
@@ -2579,6 +2592,13 @@ function render(){
   if(startupErrorShown) return;
   if(pendingAdd && pendingAdd.form.isConnected) updatePdfPicker(pendingAdd);
   var t = tab(), it;
+  var openShare = sharedAdd && !loading && sync && !sync.paused &&
+    (!sync.initial || sync.shareAddTimedOut);
+  if(openShare && t === "reader"){
+    flushReaderProgress();
+    history.replaceState(null, "", "#shelf");
+    t = "shelf";
+  }
   if(t === "reader"){
     it = readerItem();
     var waiting = loading || (sync && sync.initial && sync.running && !it);
@@ -2602,7 +2622,12 @@ function render(){
     document.getElementById("nav").hidden = false;
   }
   renderHead();
-  document.getElementById("view").innerHTML = t === "shelf" ? viewShelf() : t === "graveyard" ? viewGraveyard() : t === "notes" ? viewNotes() : viewMe();
+  var view = t === "shelf" ? viewShelf() : t === "graveyard" ? viewGraveyard() : t === "notes" ? viewNotes() : viewMe();
+  if(!loading && !sync && sharedAdd && (t !== "me" || !client)){
+    view = '<p class="lead" role="status">' + SHARE_ADD_NOTICE +
+      (client ? ' <a href="#me">前往登入</a>' : '') + '</p>' + view;
+  }
+  document.getElementById("view").innerHTML = view;
   var usage = document.getElementById("companion-usage");
   if(usage) loadCompanionUsage(sync, new Date().toISOString().slice(0, 7), usage);
   document.getElementById("tabs").innerHTML = TABS.map(function(x){return '<a href="#' + x[0] + '"' + (x[0] === t ? ' aria-current="page"' : "") + '>' + x[1] + '</a>';}).join("");
@@ -2611,6 +2636,7 @@ function render(){
   fab.className = "fab" + (full ? " full" : "");
   fab.textContent = full ? "收藏位已滿 · 先讀完一篇" : "存入一篇 · 尚餘 " + (slotCap(state.xp) - active().length) + " 位";
   hasRendered = true;
+  if(openShare) openSharedAdd();
 }
 
 /* ---------- sheets ---------- */
@@ -2650,6 +2676,23 @@ function sheetAdd(){
     try{client.functions.invoke("extract", {body:{warm:true}}).catch(function(){});}
     catch(error){}
   }
+}
+function openSharedAdd(){
+  var raw = sharedAdd.replace(/[\r\n]+/g, " ");
+  var url = firstHttpUrl(raw);
+  if(!sheetEl.hidden) closeSheet();
+  if(!demo && url && state.items.some(function(it){return it.status === "active" && it.url === url;})){
+    toast("這篇已經在書架上");
+  }else if(!demo && addSlotFull()){
+    toast("收藏位已滿，先讀完一篇才能再存");
+  }else{
+    sheetAdd();
+    pendingAdd.fromShare = true;
+    document.getElementById("add-url").value = raw;
+    parseUrlField();
+  }
+  sharedAdd = "";
+  try{sessionStorage.removeItem(SHARE_ADD_KEY);}catch(error){}
 }
 function isExtracting(draft, url){
   if(!sync || draft.account !== sync || !url || draft.url !== url || draft.article !== undefined) return false;
@@ -2750,16 +2793,20 @@ function deleteArticles(account){
   });
   articleCleanups.set(account, cleanup);
 }
+function firstHttpUrl(raw){
+  var match = raw.match(/https?:\/\/[^\s]+/i);
+  return match ? match[0] : null;
+}
 function parseUrlField(){
-  var raw = document.getElementById("add-url").value, m = raw.match(/https?:\/\/[^\s]+/i);
+  var raw = document.getElementById("add-url").value, url = firstHttpUrl(raw);
   var titleEl = document.getElementById("add-title");
-  extractForUrl(pendingAdd, m ? m[0] : null);
-  if(m){
-    var rest = raw.replace(m[0], "").replace(/\s+/g, " ").trim();
+  extractForUrl(pendingAdd, url);
+  if(url){
+    var rest = raw.replace(url, "").replace(/\s+/g, " ").trim();
     if(rest && !titleEl.value) titleEl.value = rest.slice(0, 80);
-    document.getElementById("add-plat").textContent = "識別為：" + platform(m[0]);
+    document.getElementById("add-plat").textContent = "識別為：" + platform(url);
   } else document.getElementById("add-plat").innerHTML = "&nbsp;";
-  return m ? m[0] : null;
+  return url;
 }
 function cancelPdfCheck(draft){
   draft.pdfCheck = null;
@@ -2926,7 +2973,13 @@ function submitAdd(){
   var url = parseUrlField(), title = document.getElementById("add-title").value.trim();
   if(!url){err.textContent = "沒有找到連結。請貼上以 http 開頭的網址。"; return;}
   if(!title && !isExtracting(draft, url)){err.textContent = "請填一個標題。"; return;}
-  if(addSlotFull()){err.textContent = "收藏位已滿，先讀完一篇。"; return;}
+  if(demo && draft.fromShare){
+    // The sample shelf has no local copy of the cloud data to use as a sync base.
+    state = fresh();
+    demo = false;
+    sync.baseVersion = null;
+    sync.base = emptyBase();
+  }else if(addSlotFull()){err.textContent = "收藏位已滿，先讀完一篇。"; return;}
   var item = addItem(draft, {url:url, title:title || fallbackTitle(url),
     type:draft.form.querySelector("input[name=type]:checked").value, platform:platform(url)});
   if(!title) item.autoTitle = true;
@@ -3081,6 +3134,18 @@ window.addEventListener("offline", renderHead);
 
 /* ---------- boot ---------- */
 (function(){
+  var params = new URLSearchParams(location.search), add = params.get("add");
+  if(add){
+    sharedAdd = add.slice(0, 2000);
+    try{sessionStorage.setItem(SHARE_ADD_KEY, sharedAdd);}catch(error){}
+  }else{
+    try{sharedAdd = sessionStorage.getItem(SHARE_ADD_KEY) || "";}catch(error){}
+  }
+  if(params.has("add")){
+    params.delete("add");
+    var search = params.toString();
+    history.replaceState(history.state, "", location.pathname + (search ? "?" + search : "") + (location.hash || "#shelf"));
+  }
   var cache = readLocal();
   if(cache && cache.started && Array.isArray(cache.items)){
     state = cache;
