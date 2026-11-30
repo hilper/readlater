@@ -136,8 +136,12 @@ fieldset{border:0;margin:0;padding:0}
 .pdf-status{flex:none;white-space:nowrap;font-size:12px;color:var(--muted)}
 .reader-zoom{display:flex;gap:4px;flex:none}
 .reader-zoom .btn{padding-inline:10px}
-.pdf-scroll{flex:1;min-height:0;width:100%;max-width:920px;align-self:center;overflow:auto;overflow-anchor:none}
-.pdf-pages{position:relative;display:flex;flex-direction:column;gap:10px;min-width:100%;padding:10px}
+.reader-pdf,.pdf-scroll{touch-action:manipulation;touch-action:pan-x pan-y}
+.reader-pdf .reader-bar,.reader-pdf .companion-layer,.reader-pdf .companion-ask,.reader-pdf .companion-panel,
+.reader-pdf .companion-chat,.reader-pdf .companion-shortcuts,
+.reader-pdf:not([hidden]) + #sheet,.reader-pdf:not([hidden]) + #sheet .sheet{touch-action:manipulation}
+.pdf-scroll{flex:1;min-height:0;width:100%;max-width:920px;align-self:center;overflow:auto;overflow-anchor:none;scrollbar-gutter:stable}
+.pdf-pages{position:relative;display:flex;flex-direction:column;gap:10px;padding:10px}
 .pdf-page{flex:none;width:100%;overflow:hidden;background:#fff;outline:1px solid var(--line)}
 .pdf-page canvas{display:block;width:100%;height:100%}
 .pdf-page-error{color:#444}
@@ -1140,6 +1144,10 @@ function disposeReaderPage(){
   var page = readerPage;
   readerPage = null;
   if(page.disposeFrame) page.disposeFrame();
+  if(page.pdfGestures){
+    page.pdfGestures.abort();
+    readerEl.classList.remove("reader-pdf");
+  }
   if(page.companion) disposeCompanion(page);
   clearTimeout(page.progressTimer);
   if(page.account && page.account.progressSyncTimer){
@@ -1531,8 +1539,9 @@ function mountPdfPages(page, pdfDocument, defaultRatio, status, zoomOut, zoomIn,
   pages.className = "pdf-pages";
   container.appendChild(pages);
   var slots = [], nearby = new Set(), rendered = new Set(), drawing = new Set();
-  var zooms = [1, 1.5, 2, 3], zoom = 0, width = 0, height = 0, observer, refreshFrame;
-  var visualViewport = window.visualViewport, viewportResizeTimer, scrollTimer, idle = false;
+  var zooms = [1, 1.5, 2, 3, 4], scale = 1, width = 0, height = 0, observer, refreshFrame;
+  var gesture, wheelTimer, scrollTimer, idle = false;
+  var listeners = new AbortController(), signal = listeners.signal;
   var maxCanvasPixels = 8000000, maxCanvasSide = 8192;
   for(var i = 1; i <= pdfDocument.numPages; i++){
     var element = document.createElement("div");
@@ -1543,35 +1552,51 @@ function mountPdfPages(page, pdfDocument, defaultRatio, status, zoomOut, zoomIn,
   }
   status.replaceWith(container);
   var scroll = watchReaderScroll(page, page.savedPos, {
-    current:function(){return readerPage === page;},
+    current:function(){return readerPage === page && !gesture;},
     ready:function(){return width > 0;},
     loaded:function(){return true;},
-    range:function(){return Math.max(0, container.scrollHeight - container.clientHeight);},
-    y:function(){return container.scrollTop;},
-    move:function(y){container.scrollTop = y;}
+    // transform 會暫時改變可捲動範圍，進度沿用手勢開始前的位置。
+    range:function(){return gesture ? gesture.range : Math.max(0, container.scrollHeight - container.clientHeight);},
+    y:function(){return gesture ? gesture.scrollTop : container.scrollTop;},
+    move:function(y){if(!gesture) container.scrollTop = y;}
   });
   function resizeSlot(slot){slot.element.style.height = Math.max(1, Math.round(width * slot.ratio)) + "px";}
-  function layout(){
-    var nextWidth = Math.max(1, container.clientWidth - 20) * zooms[zoom];
-    var nextHeight = container.clientHeight;
-    if(nextWidth !== width){
+  function layout(anchor){
+    var nextWidth = Math.max(1, container.clientWidth - 20) * scale;
+    var widthChanged = nextWidth !== width;
+    if(widthChanged){
       var position = page.savedPos, x = 0;
       if(width){
-        page.captureScroll();
-        if(page.userScrolled) position = page.readPosition();
-        x = container.scrollLeft * nextWidth / width;
-        rendered.forEach(release);
+        if(!anchor){
+          page.captureScroll();
+          if(page.userScrolled) position = page.readPosition();
+          x = container.scrollLeft * nextWidth / width;
+        }
         drawing.forEach(cancel);
+        rendered.forEach(function(slot){
+          if(slot.canvas) slot.failedTargetRatio = 0;
+          else release(slot);
+        });
       }
       width = nextWidth;
       pages.style.width = width + 20 + "px";
       slots.forEach(resizeSlot);
-      page.restorePosition(position);
-      container.scrollLeft = x;
-      waitForScrollIdle();
-    }else if(nextHeight !== height && !page.userScrolled){
+      if(!anchor){
+        page.restorePosition(position);
+        container.scrollLeft = x;
+      }
+    }
+    var nextHeight = container.clientHeight;
+    if(!widthChanged && !anchor && nextHeight !== height && !page.userScrolled){
       scroll.restore();
     }
+    if(anchor){
+      var el = anchor.element;
+      container.scrollLeft = el.offsetLeft + anchor.rx * el.offsetWidth + anchor.padX - anchor.x;
+      container.scrollTop = el.offsetTop + anchor.ry * el.offsetHeight + anchor.padY - anchor.y;
+      page.captureScroll();
+    }
+    if(widthChanged || anchor) waitForScrollIdle();
     if(!observer || nextHeight !== height){
       height = nextHeight;
       if(observer) observer.disconnect();
@@ -1587,8 +1612,8 @@ function mountPdfPages(page, pdfDocument, defaultRatio, status, zoomOut, zoomIn,
       }, {root:container, rootMargin:height + "px 0px"});
       slots.forEach(function(slot){observer.observe(slot.element);});
     }
-    zoomOut.disabled = zoom === 0;
-    zoomIn.disabled = zoom === zooms.length - 1;
+    zoomOut.disabled = scale === 1;
+    zoomIn.disabled = scale === 4;
     schedule();
   }
   function release(slot){
@@ -1597,7 +1622,7 @@ function mountPdfPages(page, pdfDocument, defaultRatio, status, zoomOut, zoomIn,
     if(slot.canvas) slot.canvas.width = slot.canvas.height = 0;
     if(slot.pdfPage && !drawing.has(slot)) slot.pdfPage.cleanup();
     slot.canvas = slot.pdfPage = null;
-    slot.pixelRatio = slot.failedTargetRatio = 0;
+    slot.renderWidth = slot.pixelRatio = slot.failedTargetRatio = 0;
   }
   function cancel(slot){
     slot.cancelled = true;
@@ -1614,6 +1639,7 @@ function mountPdfPages(page, pdfDocument, defaultRatio, status, zoomOut, zoomIn,
   }
   page.pdfCenter = function(){return pageAt(container.scrollTop + container.clientHeight / 2);};
   page.showPdfQuote = function(number){
+    finishZoom();
     var element = slots[number - 1].element;
     container.scrollTop = element.offsetTop - companionReadingHeight(page, container.clientHeight) / 3;
     element.classList.add("companion-mark");
@@ -1623,22 +1649,10 @@ function mountPdfPages(page, pdfDocument, defaultRatio, status, zoomOut, zoomIn,
     if(!refreshFrame) refreshFrame = requestAnimationFrame(refresh);
   }
   function basePixelRatio(){return Math.min(window.devicePixelRatio || 1, 3);}
-  function targetPixelRatio(){
-    var pinchScale = visualViewport ? Math.max(1, Math.min(visualViewport.scale, 4)) : 1;
-    return basePixelRatio() * pinchScale;
-  }
   function cappedPixelRatio(ratio, target){
     var pageHeight = width * ratio;
     return Math.min(target, Math.sqrt(maxCanvasPixels / (width * pageHeight)),
       maxCanvasSide / width, maxCanvasSide / pageHeight);
-  }
-  function onViewportResize(){
-    drawing.forEach(function(slot){if(slot.upgrading) cancel(slot);});
-    clearTimeout(viewportResizeTimer);
-    viewportResizeTimer = setTimeout(function(){
-      viewportResizeTimer = null;
-      schedule();
-    }, 300);
   }
   function waitForScrollIdle(){
     idle = false;
@@ -1648,33 +1662,35 @@ function mountPdfPages(page, pdfDocument, defaultRatio, status, zoomOut, zoomIn,
   }
   function refresh(){
     refreshFrame = null;
-    if(!currentPdfReader(page)) return;
+    if(!currentPdfReader(page) || gesture) return;
     var first = pageAt(container.scrollTop), last = pageAt(container.scrollTop + Math.max(0, height - 1));
-    var pinchRatio = targetPixelRatio(), baseRatio = basePixelRatio();
+    var target = basePixelRatio(), previewTarget = Math.min(target, 2);
     function distance(slot){return Math.max(first - slot.number, slot.number - last, 0);}
     var visible = slots.slice(first - 1, last).filter(function(slot){
       return slot.element.offsetTop < container.scrollTop + height &&
         slot.element.offsetTop + slot.element.offsetHeight > container.scrollTop;
     });
-    function outside(slot){return distance(slot) > 5 || (zoom > 0 && !visible.includes(slot) && !nearby.has(slot));}
+    function outside(slot){return distance(slot) > 5 || (scale > 1 && !visible.includes(slot) && !nearby.has(slot));}
     rendered.forEach(function(slot){if(outside(slot)) release(slot);});
     drawing.forEach(function(slot){if(outside(slot) || (slot.upgrading && !visible.includes(slot))) cancel(slot);});
     if(visible.some(function(slot){return rendered.has(slot);})) firstPageShown();
     if(Array.from(drawing).some(function(slot){return slot.upgrading;})) return;
-    function drawPreview(slot, target){
-      if(drawing.size < 2 && !rendered.has(slot) && !drawing.has(slot)) draw(slot, Math.min(target, 2), false);
+    function drawPreview(slot){
+      if(drawing.size >= 2 || drawing.has(slot)) return;
+      if(!rendered.has(slot) || (slot.canvas && slot.renderWidth !== width && !slot.failedTargetRatio)){
+        draw(slot, previewTarget, false);
+      }
     }
-    visible.forEach(function(slot){drawPreview(slot, pinchRatio);});
-    if(idle && !viewportResizeTimer && !drawing.size){
+    visible.forEach(drawPreview);
+    if(idle && !drawing.size){
       var upgrade = visible.find(function(slot){
-        var difference = Math.abs(cappedPixelRatio(slot.ratio, pinchRatio) - slot.pixelRatio);
-        return slot.canvas && slot.failedTargetRatio !== pinchRatio &&
-          difference > (slot.preview ? 1e-6 : slot.pixelRatio * 0.15);
+        if(!slot.canvas || slot.failedTargetRatio === target) return false;
+        return slot.renderWidth !== width || Math.abs(cappedPixelRatio(slot.ratio, target) - slot.pixelRatio) > 1e-6;
       });
-      if(upgrade){draw(upgrade, pinchRatio, true); return;}
+      if(upgrade){draw(upgrade, target, true); return;}
     }
     Array.from(nearby).sort(function(a,b){return distance(a) - distance(b);}).forEach(function(slot){
-      if(distance(slot) <= 5) drawPreview(slot, baseRatio);
+      if(distance(slot) <= 5) drawPreview(slot);
     });
   }
   async function draw(slot, target, upgrading){
@@ -1688,6 +1704,7 @@ function mountPdfPages(page, pdfDocument, defaultRatio, status, zoomOut, zoomIn,
       if(!current()) return;
       var natural = pdfPage.getViewport({scale:1}), ratio = natural.height / natural.width;
       if(ratio !== slot.ratio){
+        if(gesture) return;
         page.captureScroll();
         var y = container.scrollTop, el = slot.element, oldHeight = el.offsetHeight;
         var above = el.offsetTop + oldHeight <= y;
@@ -1712,7 +1729,7 @@ function mountPdfPages(page, pdfDocument, defaultRatio, status, zoomOut, zoomIn,
       slot.canvas = canvas;
       slot.pdfPage = pdfPage;
       slot.pixelRatio = pixelRatio;
-      slot.preview = !upgrading;
+      slot.renderWidth = width;
       slot.failedTargetRatio = 0;
       rendered.add(slot);
     }catch(error){
@@ -1741,24 +1758,112 @@ function mountPdfPages(page, pdfDocument, defaultRatio, status, zoomOut, zoomIn,
       if(slot.canvas && !page.companion) mountCompanion(page);
     }
   }
-  function onScroll(){page.captureScroll(); waitForScrollIdle(); schedule();}
-  container.addEventListener("scroll", onScroll, {passive:true});
-  if(visualViewport) visualViewport.addEventListener("resize", onViewportResize);
-  function zoomDown(){if(zoom > 0){zoom--; layout();}}
-  function zoomUp(){if(zoom < zooms.length - 1){zoom++; layout();}}
-  zoomOut.addEventListener("click", zoomDown);
-  zoomIn.addEventListener("click", zoomUp);
+  function anchorAt(x, y){
+    var contentX = container.scrollLeft + x, contentY = container.scrollTop + y;
+    var element = slots[pageAt(contentY) - 1].element;
+    var localX = contentX - element.offsetLeft, localY = contentY - element.offsetTop;
+    var pageX = Math.max(0, Math.min(element.offsetWidth, localX));
+    var pageY = Math.max(0, Math.min(element.offsetHeight, localY));
+    // 頁外的 padding 和頁間距在重新排版後維持原本的像素距離。
+    return {element:element, rx:pageX / element.offsetWidth, ry:pageY / element.offsetHeight,
+      padX:localX - pageX, padY:localY - pageY, x:x, y:y, contentX:contentX, contentY:contentY};
+  }
+  function beginZoom(kind, x, y){
+    page.captureScroll();
+    gesture = {kind:kind, anchor:anchorAt(x, y), startX:x, startY:y, scale:scale,
+      scrollLeft:container.scrollLeft, scrollTop:container.scrollTop,
+      range:Math.max(0, container.scrollHeight - container.clientHeight)};
+    pages.style.transformOrigin = gesture.anchor.contentX + "px " + gesture.anchor.contentY + "px";
+    return gesture;
+  }
+  function previewZoom(nextScale, x, y){
+    gesture.scale = Math.max(0.8, Math.min(4.5, nextScale));
+    gesture.anchor.x = x;
+    gesture.anchor.y = y;
+    paintZoom();
+  }
+  function paintZoom(){
+    var dx = gesture.anchor.x - gesture.startX + container.scrollLeft - gesture.scrollLeft;
+    var dy = gesture.anchor.y - gesture.startY + container.scrollTop - gesture.scrollTop;
+    pages.style.transform = "translate(" + dx + "px, " + dy + "px) scale(" + gesture.scale / scale + ")";
+  }
+  function finishZoom(){
+    if(!gesture) return;
+    clearTimeout(wheelTimer);
+    var anchor = gesture.anchor;
+    scale = Math.max(1, Math.min(4, gesture.scale));
+    gesture = null;
+    pages.style.transform = "";
+    pages.style.transformOrigin = "";
+    layout(anchor);
+  }
+  function touchPoints(touches){
+    var rect = container.getBoundingClientRect(), a = touches[0], b = touches[1];
+    return {
+      x:(a.clientX + b.clientX) / 2 - rect.left,
+      y:(a.clientY + b.clientY) / 2 - rect.top,
+      distance:Math.max(1, Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY))
+    };
+  }
+  function onTouchStart(event){
+    if(event.touches.length > 2 && gesture?.kind === "touch") finishZoom();
+    if(event.touches.length !== 2 || !Array.from(event.touches).every(function(touch){
+      return container.contains(touch.target);
+    })) return;
+    if(event.cancelable) event.preventDefault();
+    finishZoom();
+    var points = touchPoints(event.touches);
+    beginZoom("touch", points.x, points.y).distance = points.distance;
+  }
+  function onTouchMove(event){
+    if(event.touches.length > 1 && event.cancelable) event.preventDefault();
+    if(gesture?.kind !== "touch" || event.touches.length !== 2) return;
+    var points = touchPoints(event.touches);
+    previewZoom(scale * points.distance / gesture.distance, points.x, points.y);
+  }
+  function onTouchEnd(){if(gesture?.kind === "touch") finishZoom();}
+  function onWheel(event){
+    if(!event.ctrlKey) return;
+    if(event.cancelable) event.preventDefault();
+    if(gesture?.kind === "touch") return;
+    var rect = container.getBoundingClientRect(), x = event.clientX - rect.left, y = event.clientY - rect.top;
+    if(!gesture) beginZoom("wheel", x, y);
+    var unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? container.clientHeight : 1;
+    previewZoom(gesture.scale * Math.exp(-event.deltaY * unit * 0.01), x, y);
+    clearTimeout(wheelTimer);
+    wheelTimer = setTimeout(finishZoom, 150);
+  }
+  function stepZoom(up){
+    finishZoom();
+    var next = up ? zooms.find(function(step){return step > scale;}) :
+      zooms[zooms.findIndex(function(step){return step >= scale;}) - 1];
+    if(next === undefined) return;
+    var anchor = anchorAt(container.clientWidth / 2, container.clientHeight / 2);
+    scale = next;
+    layout(anchor);
+  }
+  function onScroll(){
+    if(gesture){paintZoom(); return;}
+    page.captureScroll();
+    waitForScrollIdle();
+    schedule();
+  }
+  container.addEventListener("scroll", onScroll, {passive:true, signal:signal});
+  container.addEventListener("touchmove", onTouchMove, {passive:false, signal:signal});
+  container.addEventListener("wheel", onWheel, {passive:false, signal:signal});
+  document.addEventListener("touchstart", onTouchStart, {passive:false, signal:signal});
+  document.addEventListener("touchend", onTouchEnd, {signal:signal});
+  document.addEventListener("touchcancel", onTouchEnd, {signal:signal});
+  zoomOut.addEventListener("click", function(){stepZoom(false);}, {signal:signal});
+  zoomIn.addEventListener("click", function(){stepZoom(true);}, {signal:signal});
   layout();
-  var resize = new ResizeObserver(function(){if(currentPdfReader(page)) layout();});
+  var resize = new ResizeObserver(function(){if(currentPdfReader(page) && !gesture) layout();});
   resize.observe(container);
   return function(){
     resize.disconnect();
     observer.disconnect();
-    container.removeEventListener("scroll", onScroll);
-    zoomOut.removeEventListener("click", zoomDown);
-    zoomIn.removeEventListener("click", zoomUp);
-    if(visualViewport) visualViewport.removeEventListener("resize", onViewportResize);
-    clearTimeout(viewportResizeTimer);
+    listeners.abort();
+    clearTimeout(wheelTimer);
     clearTimeout(scrollTimer);
     cancelAnimationFrame(refreshFrame);
     drawing.forEach(cancel);
@@ -1780,6 +1885,18 @@ function renderReader(it){
       (pdf ? '下載 PDF' : '原文 ↗') + '</a>' +
       '<button class="btn primary" type="button" data-act="open-read">讀完了</button></div>';
     if(pdf){
+      readerEl.classList.add("reader-pdf");
+      var pdfGestures = readerPage.pdfGestures = new AbortController();
+      var options = {passive:false, signal:pdfGestures.signal};
+      ["gesturestart", "gesturechange", "gestureend"].forEach(function(type){
+        document.addEventListener(type, function(event){event.preventDefault();}, options);
+      });
+      document.addEventListener("touchmove", function(event){
+        if(event.touches.length > 1 && event.cancelable && !event.defaultPrevented) event.preventDefault();
+      }, options);
+      document.addEventListener("wheel", function(event){
+        if(event.ctrlKey && event.cancelable && !event.defaultPrevented) event.preventDefault();
+      }, options);
       updateReaderPosition(readerPage, it);
       var zoomButtons = readerEl.querySelectorAll(".reader-zoom button");
       loadPdfReader(readerPage, pdf, readerEl.querySelector(".reader-status"), readerEl.querySelector(".pdf-status"),
@@ -1922,24 +2039,9 @@ function mountCompanion(page){
     })
   };
   var top = readerEl.querySelector(".reader-top"), bottom = readerEl.querySelector(".reader-bottom");
-  var visual = window.visualViewport, followFrame = 0;
   function sizeLayer(){
-    // 捏合放大時，「問」按鈕和浮層跟著可見區域走、維持原本大小，不會被放大到螢幕外。
-    var scale = visual ? visual.scale : 1, zoomed = scale > 1.01;
-    layer.style.setProperty("--companion-top", zoomed ? "0px" : top.offsetHeight + "px");
-    layer.style.setProperty("--companion-bottom", zoomed ? "0px" : bottom.offsetHeight + "px");
-    layer.style.transformOrigin = zoomed ? "0 0" : "";
-    layer.style.transform = zoomed ?
-      "translate(" + visual.offsetLeft + "px," + visual.offsetTop + "px) scale(" + (1 / scale) + ")" : "";
-  }
-  function followViewport(){
-    if(followFrame) return;
-    followFrame = requestAnimationFrame(function(){followFrame = 0; sizeLayer();});
-  }
-  if(visual){
-    visual.addEventListener("resize", followViewport, {signal:signal});
-    visual.addEventListener("scroll", followViewport, {signal:signal});
-    signal.addEventListener("abort", function(){cancelAnimationFrame(followFrame);}, {once:true});
+    layer.style.setProperty("--companion-top", top.offsetHeight + "px");
+    layer.style.setProperty("--companion-bottom", bottom.offsetHeight + "px");
   }
   chat.resize = new ResizeObserver(sizeLayer);
   chat.resize.observe(top);
