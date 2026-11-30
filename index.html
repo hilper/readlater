@@ -133,6 +133,7 @@ fieldset{border:0;margin:0;padding:0}
 .reader-bottom{justify-content:flex-end;border-top:1px solid var(--line);padding-bottom:calc(8px + env(safe-area-inset-bottom))}
 .reader-frame{flex:1;width:100%;min-height:0;border:0}
 .reader-status{flex:1;margin:0;padding:22px 16px;text-align:center;color:var(--muted)}
+.pdf-status{flex:none;white-space:nowrap;font-size:12px;color:var(--muted)}
 .reader-zoom{display:flex;gap:4px;flex:none}
 .reader-zoom .btn{padding-inline:10px}
 .pdf-scroll{flex:1;min-height:0;width:100%;max-width:920px;align-self:center;overflow:auto;overflow-anchor:none}
@@ -328,7 +329,156 @@ function settle(onExpire){
 }
 /* ---------- PDF storage and loading ---------- */
 var PDF_BUCKET = "readlater-pdfs", PDF_VENDOR = "vendor/pdfjs-3.11.174/";
+var PDF_CHUNK = 262144, PDF_CACHE_LIMIT = 300 * 1024 * 1024, PDF_FETCH_BLOCKS = 4, PDF_FETCH_PARALLEL = 3;
 var pdfScript, bootExpiredItems, pdfUploads = new Map(), pdfCleanups = new WeakMap();
+var pdfCacheDb, pdfCacheGeneration = 0;
+function openPdfCache(){
+  if(!pdfCacheDb){
+    pdfCacheDb = new Promise(function(resolve, reject){
+      var request = indexedDB.open("readlater-pdf-cache", 1);
+      var blocked = false;
+      request.onblocked = function(){blocked = true; reject(new Error("PDF cache blocked"));};
+      request.onerror = function(){reject(request.error);};
+      request.onupgradeneeded = function(){
+        try{
+          request.result.createObjectStore("chunks");
+          request.result.createObjectStore("files", {keyPath:"path"});
+        }catch(error){
+          reject(error);
+          try{request.transaction.abort();}catch(ignored){}
+        }
+      };
+      request.onsuccess = function(){
+        var db = request.result;
+        if(blocked){db.close(); return;}
+        db.onclose = db.onversionchange = function(){db.close(); pdfCacheDb = null;};
+        resolve(db);
+      };
+    }).catch(function(){pdfCacheDb = null; return null;});
+  }
+  return pdfCacheDb;
+}
+async function pdfCacheTransaction(mode, work){
+  try{
+    var db = await openPdfCache();
+    if(!db) return null;
+    return await new Promise(function(resolve, reject){
+      var tx = db.transaction(["files", "chunks"], mode), result;
+      function run(callback){
+        try{callback();}catch(error){
+          reject(error);
+          try{tx.abort();}catch(ignored){}
+        }
+      }
+      tx.oncomplete = function(){resolve(result);};
+      tx.onabort = tx.onerror = function(){reject(tx.error);};
+      run(function(){
+        work(tx.objectStore("files"), tx.objectStore("chunks"), function(value){result = value;},
+          function(request, callback){request.onsuccess = function(){run(function(){callback(request.result);});};});
+      });
+    });
+  }catch(error){return null;}
+}
+function pdfChunkKeys(path, first, last){
+  return IDBKeyRange.bound([path, first], [path, last]);
+}
+function touchPdfCache(path){
+  return pdfCacheTransaction("readwrite", function(files, chunks, set, read){
+    read(files.get(path), function(file){
+      if(!file) return;
+      file.usedAt = Date.now();
+      files.put(file);
+      read(chunks.getAllKeys(pdfChunkKeys(path, 0, Number.MAX_SAFE_INTEGER)), function(keys){
+        set({file:file, numbers:keys.map(function(key){return key[1];})});
+      });
+    });
+  });
+}
+function readPdfChunks(path, first, last){
+  return pdfCacheTransaction("readonly", function(files, chunks, set, read){
+    var range = pdfChunkKeys(path, first, last), keys;
+    read(chunks.getAllKeys(range), function(result){keys = result;});
+    read(chunks.getAll(range), function(blobs){
+      set(new Map(keys.map(function(key, i){return [key[1], blobs[i]];})));
+    });
+  });
+}
+function removePdfCacheFile(files, chunks, path){
+  files.delete(path);
+  chunks.delete(pdfChunkKeys(path, 0, Number.MAX_SAFE_INTEGER));
+}
+function deleteCachedPdf(path){
+  return pdfCacheTransaction("readwrite", function(files, chunks){
+    removePdfCacheFile(files, chunks, path);
+  });
+}
+function clearPdfCache(){
+  pdfCacheGeneration++;
+  return pdfCacheTransaction("readwrite", function(files, chunks){
+    files.clear();
+    chunks.clear();
+  });
+}
+function pdfChunkBytes(bytes, number){return Math.min(PDF_CHUNK, bytes - number * PDF_CHUNK);}
+function writePdfChunks(path, bytes, blocks, current){
+  return pdfCacheTransaction("readwrite", function(files, chunks, set, read){
+    if(!current()) return;
+    var summaries;
+    read(files.getAll(), function(result){summaries = result;});
+    read(chunks.getAllKeys(), function(keys){
+      if(!current()) return;
+      var totals = new Map(), numbers = new Set(), total = 0;
+      var summary = summaries.find(function(file){return file.path === path;});
+      if(summary && summary.bytes !== bytes){
+        removePdfCacheFile(files, chunks, path);
+        summaries.splice(summaries.indexOf(summary), 1);
+        summary = null;
+        keys = keys.filter(function(key){return key[0] !== path;});
+      }
+      if(!summary){
+        summary = {path:path, bytes:bytes, chunks:0, complete:false, usedAt:Date.now()};
+        summaries.push(summary);
+      }
+      var byPath = new Map(summaries.map(function(file){return [file.path, file];}));
+      keys.forEach(function(key){
+        var file = byPath.get(key[0]);
+        if(!file) return;
+        var size = pdfChunkBytes(file.bytes, key[1]);
+        total += size;
+        totals.set(file.path, (totals.get(file.path) || 0) + size);
+        if(file.path === path) numbers.add(key[1]);
+      });
+      blocks.forEach(function(blob, number){
+        chunks.put(blob, [path, number]);
+        if(!numbers.has(number)){
+          numbers.add(number);
+          total += blob.size;
+          totals.set(path, (totals.get(path) || 0) + blob.size);
+        }
+      });
+      summary.chunks = numbers.size;
+      summary.complete = numbers.size === Math.ceil(bytes / PDF_CHUNK);
+      files.put(summary);
+      if(total > PDF_CACHE_LIMIT){
+        summaries.sort(function(a,b){return a.usedAt - b.usedAt;});
+        for(var file of summaries){
+          if(total < PDF_CACHE_LIMIT) break;
+          if(readerPage && readerPage.pdfPath === file.path) continue;
+          removePdfCacheFile(files, chunks, file.path);
+          total -= totals.get(file.path) || 0;
+        }
+      }
+      set(true);
+    });
+  });
+}
+function cachePdfBlob(path, blob, current){
+  var blocks = new Map();
+  for(var offset = 0; offset < blob.size; offset += PDF_CHUNK){
+    blocks.set(offset / PDF_CHUNK, blob.slice(offset, offset + PDF_CHUNK));
+  }
+  return writePdfChunks(path, blob.size, blocks, current);
+}
 function loadPdfJs(){
   if(!pdfScript){
     pdfScript = new Promise(function(resolve, reject){
@@ -346,25 +496,56 @@ function loadPdfJs(){
   }
   return pdfScript;
 }
-function openPdf(lib, data){
-  return lib.getDocument({
-    data:data, cMapUrl:PDF_VENDOR + "cmaps/", cMapPacked:true,
+function openPdf(lib, source, signal){
+  var options = Object.assign({
+    cMapUrl:PDF_VENDOR + "cmaps/", cMapPacked:true,
     // 相對路徑以網頁為基準，由主執行緒讀取這兩種資源。
     standardFontDataUrl:PDF_VENDOR + "standard_fonts/", useWorkerFetch:false, isEvalSupported:false
-  });
+  }, source);
+  if(signal){
+    async function readResource(url){
+      var response = await fetch(url, {signal:signal});
+      if(!response.ok) throw new Error("PDF resource HTTP " + response.status);
+      return new Uint8Array(await response.arrayBuffer());
+    }
+    options.CMapReaderFactory = class {
+      constructor(options){this.baseUrl = options.baseUrl;}
+      async fetch({name}){
+        return {cMapData:await readResource(this.baseUrl + name + ".bcmap"), compressionType:1};
+      }
+    };
+    options.StandardFontDataFactory = class {
+      constructor(options){this.baseUrl = options.baseUrl;}
+      fetch({filename}){return readResource(this.baseUrl + filename);}
+    };
+  }
+  return lib.getDocument(options);
 }
 function destroyPdf(resource){if(resource && !resource.destroyed) resource.destroy().catch(function(){});}
-function pdfStorage(){return client.storage.from(PDF_BUCKET);}
+function pdfStorage(signal){
+  var bucket = client.storage.from(PDF_BUCKET);
+  if(signal){
+    // 此版 Storage SDK 的 download 與 createSignedUrl 未提供 signal 參數。
+    var fetchStorage = bucket.fetch;
+    bucket.fetch = function(input, init){
+      if(signal.aborted) throw signal.reason;
+      return fetchStorage(input, Object.assign({}, init, {signal:signal}));
+    };
+  }
+  return bucket;
+}
 function pdfPath(account, id){return account.user.id + "/" + id + ".pdf";}
 async function deletePdf(it){
   if(!sync || !it.pdf || it.pdf.path !== pdfPath(sync, it.id) || String(it.id).includes("/")) return;
-  try{await pdfStorage().remove([it.pdf.path]);}catch(error){}
+  await Promise.allSettled([deleteCachedPdf(it.pdf.path), pdfStorage().remove([it.pdf.path])]);
 }
 function deleteReaderData(it){
   deletePdf(it);
   if(sync) deleteChats(sync, it.id);
 }
 function deleteAllPdfs(account){
+  clearPdfCache();
+  if(!account) return;
   var outstanding = Array.from(pdfUploads).filter(function(entry){return entry[0].uploadAccount === account;})
     .map(function(entry){return entry[1];});
   var previous = pdfCleanups.get(account);
@@ -544,6 +725,7 @@ function refreshSync(){
 }
 function clearAccountData(){
   sync = null;
+  var clearedPdfCache = clearPdfCache();
   bootExpiredItems = null;
   try{
     localStorage.removeItem(LS_KEY);
@@ -552,6 +734,7 @@ function clearAccountData(){
   state = demoState();
   demo = true;
   closeSheet();
+  return clearedPdfCache;
 }
 function setSession(session){
   var user = session && session.user;
@@ -649,7 +832,7 @@ async function signOut(){
     await current.running;
     var result = await client.auth.signOut({ scope: "local" });
     if(result.error) throw result.error;
-    if(sync === current) clearAccountData();
+    if(sync === current) await clearAccountData();
   }catch(error){
     if(sync === current){
       current.paused = false;
@@ -1012,45 +1195,335 @@ async function loadArticle(page){
 function currentPdfReader(page){
   return readerPage === page && page.account === sync && page.hash === location.hash;
 }
-async function setPdfDownload(page, path, link){
-  try{
-    var result = await pdfStorage().createSignedUrl(path, 3600);
-    if(!result.error && currentPdfReader(page)) link.href = result.data.signedUrl;
-  }catch(error){}
+function pdfDownloadSource(path, link, signal){
+  var bucket = pdfStorage(signal), signing, expiresAt = 0, refreshTimer;
+  function refresh(){getUrl().catch(function(){});}
+  function invalidate(url){
+    if(link.getAttribute("href") === url){
+      expiresAt = 0;
+      link.removeAttribute("href");
+    }
+  }
+  async function getUrl(){
+    if(signal.aborted) throw signal.reason;
+    if(Date.now() < expiresAt) return link.getAttribute("href");
+    if(!signing){
+      var started = Date.now();
+      signing = bucket.createSignedUrl(path, 3600).then(function(result){
+        if(signal.aborted) throw signal.reason;
+        if(result.error) throw result.error;
+        var url = result.data.signedUrl;
+        link.href = url;
+        expiresAt = started + 3540000;
+        clearTimeout(refreshTimer);
+        refreshTimer = setTimeout(refresh, Math.max(0, expiresAt - Date.now()));
+        return url;
+      }).finally(function(){signing = null;});
+    }
+    return signing;
+  }
+  signal.addEventListener("abort", function(){clearTimeout(refreshTimer);}, {once:true});
+  refresh();
+  return {getUrl:getUrl, invalidate:invalidate, bucket:bucket};
 }
-async function loadPdfReader(page, pdf, status, link, zoomOut, zoomIn){
-  var task, pdfDocument, releasePages;
+function waitForPdfRetry(delay, signal){
+  return new Promise(function(resolve, reject){
+    if(signal.aborted){reject(signal.reason); return;}
+    var timer = setTimeout(function(){
+      signal.removeEventListener("abort", abort);
+      resolve();
+    }, delay);
+    function abort(){clearTimeout(timer); reject(signal.reason);}
+    signal.addEventListener("abort", abort, {once:true});
+  });
+}
+function pdfRangeSource(lib, bytes, path, source, signal, current, cache, changed){
+  var transport = new lib.PDFDataRangeTransport(bytes, null);
+  var count = Math.ceil(bytes / PDF_CHUNK), offset = 0, downloaded = 0;
+  var known = new Set(), memory = new Map(), fetching = new Map(), demands = new Set();
+  var cacheAvailable = cache !== null, failed = new Map(), watchers = new Set();
+  if(cache && cache.file.bytes === bytes) cache.numbers.forEach(noteBlock);
+  function noteBlock(number){
+    if(number >= 0 && number < count && !known.has(number)){
+      known.add(number);
+      downloaded += pdfChunkBytes(bytes, number);
+    }
+  }
+  async function fetchBlocks(first, last){
+    var begin = first * PDF_CHUNK, end = Math.min(bytes, (last + 1) * PDF_CHUNK);
+    for(var delay of [0, 1000, 3000]){
+      if(delay) await waitForPdfRetry(delay, signal);
+      if(signal.aborted) throw signal.reason;
+      var release = await acquireSlot();
+      try{
+        var url = await source.getUrl();
+        var response = await fetch(url, {headers:{Range:"bytes=" + begin + "-" + (end - 1)}, signal:signal});
+        if(response.status === 401 || response.status === 403) source.invalidate(url);
+        if(response.status !== 206){
+          if(response.body) response.body.cancel().catch(function(){});
+          throw new Error("PDF range HTTP " + response.status);
+        }
+        var blob = await response.blob();
+        release();
+        if(blob.size !== end - begin) throw new Error("Incomplete PDF range");
+        var blocks = new Map();
+        for(var number = first; number <= last; number++){
+          var start = (number - first) * PDF_CHUNK;
+          var block = blob.slice(start, start + PDF_CHUNK);
+          blocks.set(number, block);
+          memory.set(number, block);
+          noteBlock(number);
+        }
+        if(cacheAvailable && !await writePdfChunks(path, bytes, blocks, current)) cacheAvailable = false;
+        if(!signal.aborted) changed(downloaded, false);
+        return blocks;
+      }catch(error){
+        release();
+        if(signal.aborted || delay === 3000) throw error;
+      }
+    }
+  }
+  // 同時最多 PDF_FETCH_PARALLEL 個網路請求，依發出先後排隊。
+  var active = 0, queue = [];
+  function acquireSlot(){
+    return new Promise(function(resolve, reject){
+      function start(){
+        if(signal.aborted){reject(signal.reason); return;}
+        active++;
+        var released = false;
+        resolve(function(){
+          if(released) return;
+          released = true;
+          active--;
+          var next = queue.shift();
+          if(next) next();
+        });
+      }
+      if(active < PDF_FETCH_PARALLEL) start();
+      else queue.push(start);
+    });
+  }
+  signal.addEventListener("abort", function(){queue.splice(0).forEach(function(start){start();});}, {once:true});
+  async function waitForDemand(){
+    while(demands.size && !signal.aborted) await Promise.allSettled(Array.from(demands));
+    if(signal.aborted) throw signal.reason;
+  }
+  function startFetch(first, last){
+    var request = fetchBlocks(first, last);
+    for(var number = first; number <= last; number++) fetching.set(number, request);
+    function release(){
+      for(var number = first; number <= last; number++) fetching.delete(number);
+    }
+    request.then(release, release);
+    return request;
+  }
+  async function loadBlocks(first, last, background){
+    var blocks = new Map();
+    for(var number = first; number <= last; number++){
+      if(memory.has(number)) blocks.set(number, memory.get(number));
+    }
+    if(cacheAvailable && blocks.size < last - first + 1 && (!cache || cache.file.bytes === bytes)){
+      var saved = await readPdfChunks(path, first, last);
+      if(!saved) cacheAvailable = false;
+      else saved.forEach(function(blob, number){
+        if(!blocks.has(number) && blob instanceof Blob && blob.size === pdfChunkBytes(bytes, number)) blocks.set(number, blob);
+      });
+    }
+    function available(number){return blocks.has(number) || memory.has(number) || fetching.has(number);}
+    function use(fetched){fetched.forEach(function(blob, number){blocks.set(number, blob);});}
+    var pending = new Set();
+    for(var number = first; number <= last; number++){
+      if(blocks.has(number)) continue;
+      if(background) await waitForDemand();
+      if(signal.aborted) throw signal.reason;
+      if(memory.has(number)){blocks.set(number, memory.get(number)); continue;}
+      var request = fetching.get(number);
+      if(!request){
+        // 每個網路請求最多 1 MB：慢網路中途斷線時只損失一小段，已收到的分塊會立即存起來。
+        var end = number;
+        while(end < last && end - number < PDF_FETCH_BLOCKS - 1 && !available(end + 1)) end++;
+        request = startFetch(number, end);
+      }
+      if(background) use(await request);
+      else pending.add(request);
+    }
+    var results = await Promise.allSettled(pending);
+    var failure = results.find(function(result){return result.status === "rejected";});
+    if(failure) throw failure.reason;
+    results.forEach(function(result){use(result.value);});
+    return Array.from({length:last - first + 1}, function(_, i){
+      noteBlock(first + i);
+      return blocks.get(first + i);
+    });
+  }
+  function notify(){watchers.forEach(function(check){check();});}
+  function watch(operation){
+    return new Promise(function(resolve, reject){
+      var timer;
+      function finish(callback, value){
+        clearTimeout(timer);
+        signal.removeEventListener("abort", abort);
+        watchers.delete(check);
+        callback(value);
+      }
+      function abort(){finish(reject, signal.reason);}
+      function check(){
+        clearTimeout(timer);
+        // pdf.js 會共用缺塊請求。首個請求失敗後，等待同一缺塊的其他操作可能不會收到錯誤。
+        if(failed.size && !demands.size){
+          timer = setTimeout(function(){finish(reject, new Error("PDF range unavailable"));}, 3000);
+        }
+      }
+      Promise.resolve(operation).then(function(value){finish(resolve, value);}, function(error){finish(reject, error);});
+      if(signal.aborted){abort(); return;}
+      signal.addEventListener("abort", abort, {once:true});
+      watchers.add(check);
+      check();
+    });
+  }
+  transport.requestDataRange = function(begin, end){
+    var first = Math.floor(begin / PDF_CHUNK), last = Math.floor((end - 1) / PDF_CHUNK);
+    var request = loadBlocks(first, last, false).then(async function(blocks){
+      var start = begin - first * PDF_CHUNK;
+      var data = await new Blob(blocks).slice(start, start + end - begin).arrayBuffer();
+      if(!signal.aborted) transport.onDataRange(begin, new Uint8Array(data));
+    }).catch(function(error){
+      if(signal.aborted) return;
+      failed.set(begin, end);
+      // 固定版本的 PDFDataRangeTransport 沒有錯誤方法，直接拒絕對應 range reader 的讀取。
+      var stream = rangeTask._transport?._networkStream;
+      var reader = stream?._rangeReaders.find(function(entry){return entry._begin === begin && entry._end === end;});
+      if(reader){
+        reader.read = function(){return Promise.reject(error);};
+        reader._requests.splice(0).forEach(function(pending){pending.reject(error);});
+        stream._removeRangeReader(reader);
+      }
+    }).finally(function(){
+      demands.delete(request);
+      notify();
+    });
+    demands.add(request);
+    notify();
+  };
+  var rangeTask;
+  async function fill(){
+    try{
+      while(offset < count){
+        await waitForDemand();
+        var last = Math.min(count - 1, offset + 3);
+        var blocks = await loadBlocks(offset, last, true);
+        var data = new Uint8Array(await new Blob(blocks).arrayBuffer());
+        await waitForDemand();
+        // onDataRange 只能回覆已註冊的範圍，背景補齊走連續資料通道。
+        transport.onDataProgressiveRead(data);
+        for(; offset <= last; offset++) memory.delete(offset);
+        failed.forEach(function(end, begin){
+          if(end <= offset * PDF_CHUNK) failed.delete(begin);
+        });
+        notify();
+        changed(downloaded, offset === count);
+      }
+      transport.onDataProgressiveDone();
+    }catch(error){
+      if(!signal.aborted) changed(downloaded, false, true);
+    }
+  }
+  return {watch:watch, fill:fill, downloaded:function(){return downloaded;}, open:function(){
+    rangeTask = openPdf(lib, {range:transport, rangeChunkSize:PDF_CHUNK, disableAutoFetch:true, disableStream:true}, signal);
+    return rangeTask;
+  }};
+}
+async function loadPdfReader(page, pdf, status, downloadStatus, link, zoomOut, zoomIn){
+  var task, pdfDocument, releasePages, range;
+  var controller = new AbortController(), signal = controller.signal, generation = pdfCacheGeneration;
+  function current(){return !signal.aborted && currentPdfReader(page);}
+  function canCache(){
+    var item = find(page.id);
+    return current() && generation === pdfCacheGeneration && item?.pdf?.path === pdf.path &&
+      (item.status === "active" || item.status === "read");
+  }
+  page.watchPdf = function(operation){return range ? range.watch(operation) : operation;};
+  status.textContent = "正在載入 PDF…";
   page.disposePdf = function(){
+    controller.abort();
     if(releasePages) releasePages();
     if(pdfDocument) destroyPdf(pdfDocument);
     else destroyPdf(task);
   };
   try{
-    setPdfDownload(page, pdf.path, link);
-    var results = await Promise.all([loadPdfJs(), pdfStorage().download(pdf.path)]);
-    if(!currentPdfReader(page)) return;
-    if(results[1].error) throw results[1].error;
-    var buffer = await results[1].data.arrayBuffer();
-    if(!currentPdfReader(page)) return;
-    task = openPdf(results[0], buffer);
-    pdfDocument = await task.promise;
-    if(!currentPdfReader(page)) return;
-    var first = await pdfDocument.getPage(1);
-    if(!currentPdfReader(page)) return;
-    var viewport = first.getViewport({scale:1});
-    releasePages = mountPdfPages(page, pdfDocument, viewport.height / viewport.width, status, zoomOut, zoomIn);
+    var source = pdfDownloadSource(pdf.path, link, signal);
+    var results = await Promise.all([loadPdfJs(), touchPdfCache(pdf.path)]);
+    if(!current()) return;
+    var lib = results[0], cache = results[1], bytes = pdf.bytes, buffer;
+    if(cache && cache.file.complete && (!bytes || cache.file.bytes === bytes)){
+      var count = Math.ceil(cache.file.bytes / PDF_CHUNK);
+      var blocks = await readPdfChunks(pdf.path, 0, count - 1), parts = [];
+      for(var i = 0; blocks && i < count; i++){
+        var blob = blocks.get(i);
+        if(!blob || blob.size !== pdfChunkBytes(cache.file.bytes, i)) break;
+        parts.push(blob);
+      }
+      if(parts.length === count) buffer = await new Blob(parts).arrayBuffer();
+    }
+    if(!current()) return;
+    if(!buffer && (!Number.isSafeInteger(bytes) || bytes <= 0)){
+      var result = await source.bucket.download(pdf.path);
+      if(!current()) return;
+      if(result.error) throw result.error;
+      await cachePdfBlob(pdf.path, result.data, canCache);
+      buffer = await result.data.arrayBuffer();
+    }
+    if(!current()) return;
+    var started = false, backgroundStopped = false;
+    page.pdfDownloadComplete = Boolean(buffer);
+    function progress(downloaded, complete, stopped){
+      if(stopped) backgroundStopped = true;
+      page.pdfDownloadComplete = complete;
+      page.pdfDownloadPercent = complete ? 100 : Math.min(99, Math.floor(100 * downloaded / bytes));
+      if(started){
+        downloadStatus.hidden = complete || backgroundStopped;
+        var label = "已下載 " + page.pdfDownloadPercent + "%";
+        if(downloadStatus.textContent !== label) downloadStatus.textContent = label;
+      }
+      updateCompanionPdfDownload(page);
+    }
+    if(buffer) task = openPdf(lib, {data:buffer}, signal);
+    else{
+      range = pdfRangeSource(lib, bytes, pdf.path, source, signal, canCache, cache, progress);
+      task = range.open();
+      progress(range.downloaded(), false);
+    }
+    pdfDocument = await page.watchPdf(task.promise);
+    if(!current()) return;
+    var first = await page.watchPdf(pdfDocument.getPage(1)).catch(function(){return null;});
+    if(!current()) return;
+    var viewport = first && first.getViewport({scale:1});
+    downloadStatus.textContent = status.textContent;
+    downloadStatus.hidden = false;
+    function firstPageShown(){
+      if(started) return;
+      started = true;
+      downloadStatus.hidden = true;
+      if(range){
+        progress(range.downloaded(), false);
+        range.fill();
+      }
+    }
     page.pdfDocument = pdfDocument;
+    releasePages = mountPdfPages(page, pdfDocument, viewport ? viewport.height / viewport.width : Math.SQRT2,
+      status, zoomOut, zoomIn, firstPageShown);
   }catch(error){
-    if(currentPdfReader(page)){
+    if(current()){
       page.disposePdf();
       page.disposePdf = null;
+      downloadStatus.hidden = true;
       status.textContent = "PDF 暫時讀不到";
       var container = readerEl.querySelector(".pdf-scroll");
       if(container) container.replaceWith(status);
     }
   }
 }
-function mountPdfPages(page, pdfDocument, defaultRatio, status, zoomOut, zoomIn){
+function mountPdfPages(page, pdfDocument, defaultRatio, status, zoomOut, zoomIn, firstPageShown){
   var container = document.createElement("div"), pages = document.createElement("div");
   container.className = "pdf-scroll";
   container.tabIndex = 0;
@@ -1059,7 +1532,7 @@ function mountPdfPages(page, pdfDocument, defaultRatio, status, zoomOut, zoomIn)
   container.appendChild(pages);
   var slots = [], nearby = new Set(), rendered = new Set(), drawing = new Set();
   var zooms = [1, 1.5, 2, 3], zoom = 0, width = 0, height = 0, observer, refreshFrame;
-  var visualViewport = window.visualViewport, viewportResizeTimer;
+  var visualViewport = window.visualViewport, viewportResizeTimer, scrollTimer, idle = false;
   var maxCanvasPixels = 8000000, maxCanvasSide = 8192;
   for(var i = 1; i <= pdfDocument.numPages; i++){
     var element = document.createElement("div");
@@ -1095,6 +1568,7 @@ function mountPdfPages(page, pdfDocument, defaultRatio, status, zoomOut, zoomIn)
       slots.forEach(resizeSlot);
       page.restorePosition(position);
       container.scrollLeft = x;
+      waitForScrollIdle();
     }else if(nextHeight !== height && !page.userScrolled){
       scroll.restore();
     }
@@ -1159,42 +1633,58 @@ function mountPdfPages(page, pdfDocument, defaultRatio, status, zoomOut, zoomIn)
       maxCanvasSide / width, maxCanvasSide / pageHeight);
   }
   function onViewportResize(){
+    drawing.forEach(function(slot){if(slot.upgrading) cancel(slot);});
     clearTimeout(viewportResizeTimer);
     viewportResizeTimer = setTimeout(function(){
       viewportResizeTimer = null;
       schedule();
     }, 300);
   }
+  function waitForScrollIdle(){
+    idle = false;
+    clearTimeout(scrollTimer);
+    drawing.forEach(function(slot){if(slot.upgrading) cancel(slot);});
+    scrollTimer = setTimeout(function(){idle = true; schedule();}, 400);
+  }
   function refresh(){
     refreshFrame = null;
     if(!currentPdfReader(page)) return;
-    var first = pageAt(container.scrollTop), last = pageAt(container.scrollTop + height);
+    var first = pageAt(container.scrollTop), last = pageAt(container.scrollTop + Math.max(0, height - 1));
     var pinchRatio = targetPixelRatio(), baseRatio = basePixelRatio();
     function distance(slot){return Math.max(first - slot.number, slot.number - last, 0);}
-    // 捏合放大時只有畫面上的頁面畫高清，其餘維持一般解析度，避免 iPhone 記憶體不足。
-    function want(slot){return distance(slot) === 0 ? pinchRatio : baseRatio;}
-    function outside(slot){return distance(slot) > 5 || (zoom > 0 && !nearby.has(slot));}
+    var visible = slots.slice(first - 1, last).filter(function(slot){
+      return slot.element.offsetTop < container.scrollTop + height &&
+        slot.element.offsetTop + slot.element.offsetHeight > container.scrollTop;
+    });
+    function outside(slot){return distance(slot) > 5 || (zoom > 0 && !visible.includes(slot) && !nearby.has(slot));}
     rendered.forEach(function(slot){if(outside(slot)) release(slot);});
-    drawing.forEach(function(slot){if(outside(slot) || (slot.canvas && !nearby.has(slot))) cancel(slot);});
-    Array.from(nearby).sort(function(a,b){return distance(a) - distance(b);}).some(function(slot){
-      if(drawing.size >= 2) return true;
-      if(distance(slot) > 5 || drawing.has(slot)) return false;
-      var targetRatio = want(slot);
-      if(!rendered.has(slot)) draw(slot, targetRatio);
-      else if(slot.canvas && !viewportResizeTimer && slot.failedTargetRatio !== targetRatio &&
-          Math.abs(cappedPixelRatio(slot.ratio, targetRatio) - slot.pixelRatio) > slot.pixelRatio * 0.15){
-        draw(slot, targetRatio);
-      }
-      return false;
+    drawing.forEach(function(slot){if(outside(slot) || (slot.upgrading && !visible.includes(slot))) cancel(slot);});
+    if(visible.some(function(slot){return rendered.has(slot);})) firstPageShown();
+    if(Array.from(drawing).some(function(slot){return slot.upgrading;})) return;
+    function drawPreview(slot, target){
+      if(drawing.size < 2 && !rendered.has(slot) && !drawing.has(slot)) draw(slot, Math.min(target, 2), false);
+    }
+    visible.forEach(function(slot){drawPreview(slot, pinchRatio);});
+    if(idle && !viewportResizeTimer && !drawing.size){
+      var upgrade = visible.find(function(slot){
+        var difference = Math.abs(cappedPixelRatio(slot.ratio, pinchRatio) - slot.pixelRatio);
+        return slot.canvas && slot.failedTargetRatio !== pinchRatio &&
+          difference > (slot.preview ? 1e-6 : slot.pixelRatio * 0.15);
+      });
+      if(upgrade){draw(upgrade, pinchRatio, true); return;}
+    }
+    Array.from(nearby).sort(function(a,b){return distance(a) - distance(b);}).forEach(function(slot){
+      if(distance(slot) <= 5) drawPreview(slot, baseRatio);
     });
   }
-  async function draw(slot, target){
+  async function draw(slot, target, upgrading){
     drawing.add(slot);
     slot.cancelled = false;
+    slot.upgrading = upgrading;
     var pdfPage = slot.pdfPage, canvas;
     function current(){return !slot.cancelled && currentPdfReader(page);}
     try{
-      if(!pdfPage) pdfPage = await pdfDocument.getPage(slot.number);
+      if(!pdfPage) pdfPage = await page.watchPdf(pdfDocument.getPage(slot.number));
       if(!current()) return;
       var natural = pdfPage.getViewport({scale:1}), ratio = natural.height / natural.width;
       if(ratio !== slot.ratio){
@@ -1214,7 +1704,7 @@ function mountPdfPages(page, pdfDocument, defaultRatio, status, zoomOut, zoomIn)
       canvas.height = Math.max(1, Math.floor(width * ratio * pixelRatio));
       canvas.setAttribute("aria-label", "第 " + slot.number + " 頁");
       slot.task = pdfPage.render({canvasContext:canvas.getContext("2d"), viewport:viewport});
-      await slot.task.promise;
+      await page.watchPdf(slot.task.promise);
       if(!current()) return;
       var previousCanvas = slot.canvas;
       slot.element.replaceChildren(canvas);
@@ -1222,10 +1712,12 @@ function mountPdfPages(page, pdfDocument, defaultRatio, status, zoomOut, zoomIn)
       slot.canvas = canvas;
       slot.pdfPage = pdfPage;
       slot.pixelRatio = pixelRatio;
+      slot.preview = !upgrading;
       slot.failedTargetRatio = 0;
       rendered.add(slot);
     }catch(error){
       if(current()){
+        if(slot.task) slot.task.cancel();
         if(slot.canvas){
           slot.failedTargetRatio = target;
           return;
@@ -1243,9 +1735,13 @@ function mountPdfPages(page, pdfDocument, defaultRatio, status, zoomOut, zoomIn)
       if(pdfPage && slot.pdfPage !== pdfPage) pdfPage.cleanup();
       if(currentPdfReader(page)) schedule();
     }
-    if(current() && slot.canvas && !page.companion) mountCompanion(page);
+    if(current() && rendered.has(slot)){
+      var y = container.scrollTop;
+      if(slot.element.offsetTop < y + height && slot.element.offsetTop + slot.element.offsetHeight > y) firstPageShown();
+      if(slot.canvas && !page.companion) mountCompanion(page);
+    }
   }
-  function onScroll(){page.captureScroll(); schedule();}
+  function onScroll(){page.captureScroll(); waitForScrollIdle(); schedule();}
   container.addEventListener("scroll", onScroll, {passive:true});
   if(visualViewport) visualViewport.addEventListener("resize", onViewportResize);
   function zoomDown(){if(zoom > 0){zoom--; layout();}}
@@ -1263,6 +1759,7 @@ function mountPdfPages(page, pdfDocument, defaultRatio, status, zoomOut, zoomIn)
     zoomIn.removeEventListener("click", zoomUp);
     if(visualViewport) visualViewport.removeEventListener("resize", onViewportResize);
     clearTimeout(viewportResizeTimer);
+    clearTimeout(scrollTimer);
     cancelAnimationFrame(refreshFrame);
     drawing.forEach(cancel);
     rendered.forEach(release);
@@ -1276,7 +1773,7 @@ function renderReader(it){
     readerPage = {hash:location.hash, account:sync, id:it && it.id, pdfPath:path, isPdf:Boolean(pdf)};
     readerEl.innerHTML = '<div class="reader-bar reader-top"><button class="btn" type="button" data-act="close-reader">← 返回</button>' +
       '<span class="reader-site"></span>' + (pdf
-        ? '<div class="reader-zoom"><button class="btn" type="button" aria-label="縮小" disabled>−</button>' +
+        ? '<span class="pdf-status" role="status" hidden></span><div class="reader-zoom"><button class="btn" type="button" aria-label="縮小" disabled>−</button>' +
           '<button class="btn" type="button" aria-label="放大" disabled>＋</button></div>' : '') +
       '</div><p class="reader-status" role="status">載入中…</p>' +
       '<div class="reader-bar reader-bottom" hidden><a class="btn" target="_blank" rel="noopener noreferrer">' +
@@ -1285,8 +1782,8 @@ function renderReader(it){
     if(pdf){
       updateReaderPosition(readerPage, it);
       var zoomButtons = readerEl.querySelectorAll(".reader-zoom button");
-      loadPdfReader(readerPage, pdf, readerEl.querySelector(".reader-status"), readerEl.querySelector(".reader-bottom a"),
-        zoomButtons[0], zoomButtons[1]);
+      loadPdfReader(readerPage, pdf, readerEl.querySelector(".reader-status"), readerEl.querySelector(".pdf-status"),
+        readerEl.querySelector(".reader-bottom a"), zoomButtons[0], zoomButtons[1]);
     }else if(it) loadArticle(readerPage);
   }
   var article = readerPage.article;
@@ -1345,6 +1842,8 @@ var COMPANION_ERRORS = {
   no_balance:"DeepSeek 餘額不足，請儲值後再試。",
   busy:"DeepSeek 目前太忙，稍後再試。",
   no_article:"找不到這篇的正文。",
+  pdf_text_failed:"這一頁的 PDF 文字暫時讀不到。",
+  pdf_page_image:"這一頁沒有可讀的 PDF 文字。",
   401:"登入已過期，請重新登入。",
   ai_failed:"沒有連上 AI，請再試一次。"
 };
@@ -1570,7 +2069,7 @@ function toggleCompanion(page, open){
     chat.historyStarted = true;
     loadCompanionHistory(page);
   }
-  if(page.isPdf && !page.pdfTextTask) page.pdfTextTask = loadCompanionPdfText(page);
+  if(page.isPdf) updateCompanionPdfDownload(page);
 }
 function companionAtBottom(log){
   return log.scrollHeight - log.clientHeight - log.scrollTop <= 2;
@@ -1589,29 +2088,50 @@ async function loadCompanionHistory(page){
   log.insertBefore(fragment, status.nextSibling);
   log.scrollTop = follow ? log.scrollHeight : log.scrollTop + log.scrollHeight - height;
 }
+function updateCompanionPdfDownload(page){
+  var chat = page.companion;
+  if(!chat || !chat.open) return;
+  if(page.pdfDownloadComplete){
+    if(!page.pdfTextTask) page.pdfTextTask = loadCompanionPdfText(page);
+  }else{
+    chat.pdfStatus.hidden = false;
+    var hint = "PDF 還在下載（" + page.pdfDownloadPercent + "%），下載完才能問整份；現在可以先問目前這頁";
+    if(chat.pdfStatus.textContent !== hint) chat.pdfStatus.textContent = hint;
+    if(chat.pdfState !== "ready"){
+      chat.pdfState = "ready";
+      updateCompanionControls(chat);
+    }
+  }
+}
+async function readCompanionPdfPage(page, number){
+  var pages = page.pdfTextPages || (page.pdfTextPages = []);
+  if(pages[number - 1]) return pages[number - 1];
+  var pdfPage = await page.watchPdf(page.pdfDocument.getPage(number));
+  if(!currentPdfReader(page)) throw new Error("PDF reader closed");
+  var content = await page.watchPdf(pdfPage.getTextContent());
+  var text = content.items.map(function(item){
+    return typeof item.str === "string" ? item.str + (item.hasEOL ? "\n" : " ") : "";
+  }).join("").trim();
+  return pages[number - 1] = {text:text, searchable:normalizeCompanionText(text)};
+}
 async function loadCompanionPdfText(page){
   var chat = page.companion, status = chat.pdfStatus, pdf = page.pdfDocument;
+  chat.pdfState = "loading";
+  updateCompanionControls(chat);
   status.hidden = false;
   status.textContent = "正在讀取 PDF 文字…";
-  var text = "", count = 0, pages = [];
+  var text = "", count = 0;
   try{
     for(var number = 1; number <= pdf.numPages; number++){
-      var pdfPage = await pdf.getPage(number);
+      var entry = await readCompanionPdfPage(page, number);
       if(chat.listeners.signal.aborted) return;
-      var content = await pdfPage.getTextContent();
-      if(chat.listeners.signal.aborted) return;
-      var pageText = content.items.map(function(item){
-        return typeof item.str === "string" ? item.str + (item.hasEOL ? "\n" : " ") : "";
-      }).join("").trim();
-      pages.push({text:pageText, searchable:normalizeCompanionText(pageText)});
-      count += pages[pages.length - 1].searchable.length;
+      count += entry.searchable.length;
       if(text.length < 120000){
         var heading = number === 1 ? "" : "\n\n〔第 " + number + " 頁〕\n";
-        text += (heading + pageText).slice(0, 120000 - text.length);
+        text += (heading + entry.text).slice(0, 120000 - text.length);
       }
     }
     page.pdfText = text;
-    page.pdfTextPages = pages;
     chat.pdfState = count < 50 ? "image" : "ready";
     status.hidden = chat.pdfState === "ready";
     status.textContent = chat.pdfState === "image" ? "這份 PDF 是圖片，AI 讀不到文字" : "";
@@ -1698,7 +2218,7 @@ function companionQuoteTarget(page, quote){
   if(!text) return null;
   if(page.isPdf){
     var pages = page.pdfTextPages;
-    var i = pages ? pages.findIndex(function(entry){return entry.searchable.includes(text);}) : -1;
+    var i = pages ? pages.findIndex(function(entry){return entry && entry.searchable.includes(text);}) : -1;
     return i < 0 ? null : i + 1;
   }
   var index = companionArticleIndex(page.companion);
@@ -1817,13 +2337,15 @@ function refreshCompanionQuotes(page){
   chat.rounds.forEach(function(round){if(round.complete) renderCompanionAnswer(page, round);});
   if(follow) chat.log.scrollTop = chat.log.scrollHeight;
 }
-function companionPayload(page, it, question){
+async function companionPayload(page, it, question){
   var chat = page.companion;
   var payload = {itemId:page.id, title:page.article && page.article.title || it.title,
     site:readerEl.querySelector(".reader-site").textContent || it.platform, question:question, deep:chat.deep.checked};
   if(page.isPdf){
-    payload.text = page.pdfText;
-    payload.focus = page.pdfTextPages[page.pdfCenter() - 1].text.slice(0, 1500);
+    var number = page.pdfCenter(), fullText = page.pdfText;
+    var entry = await readCompanionPdfPage(page, number);
+    payload.text = fullText === undefined ? entry.text.slice(0, 120000) : fullText;
+    payload.focus = entry.text.slice(0, 1500);
   }else{
     payload.focus = companionArticleFocus(chat);
     var selection = companionSelection(chat);
@@ -1874,7 +2396,6 @@ async function streamCompanion(response, onRecord){
 async function requestCompanion(page, round){
   var chat = page.companion, it = find(page.id);
   if(!it || !canAskCompanion(page)) return;
-  var payload = companionPayload(page, it, round.prompt);
   var request = chat.request = new AbortController(), signal = request.signal;
   function paint(){
     if(chat.listeners.signal.aborted || !currentPdfReader(page)) return;
@@ -1888,6 +2409,14 @@ async function requestCompanion(page, round){
   updateCompanionControls(chat);
   paint();
   try{
+    var payload;
+    try{payload = await companionPayload(page, it, round.prompt);}
+    catch(error){round.error = page.isPdf ? "pdf_text_failed" : "ai_failed"; return;}
+    if(signal.aborted) return;
+    if(page.isPdf){
+      if(!payload.text){round.error = "pdf_page_image"; return;}
+      refreshCompanionQuotes(page);
+    }
     var result = await client.auth.getSession();
     if(signal.aborted) return;
     var session = result.data && result.data.session;
@@ -2183,7 +2712,7 @@ async function selectPdf(draft, input){
   try{
     var results = await Promise.all([loadPdfJs(), file.arrayBuffer()]);
     if(!current()) return;
-    draft.pdfTask = openPdf(results[0], results[1]);
+    draft.pdfTask = openPdf(results[0], {data:results[1]});
     var pdf = await draft.pdfTask.promise;
     if(!current()) return;
     if(!pdf.numPages) throw new Error("PDF has no pages");
@@ -2228,6 +2757,7 @@ async function submitPdf(draft, title, err){
   if(!title){err.textContent = "請填一個標題。"; return;}
   if(addSlotFull()){err.textContent = "收藏位已滿，先讀完一篇。"; return;}
   var account = sync, cleanup = pdfCleanups.get(account), file = draft.pdfFile;
+  var generation = pdfCacheGeneration;
   var path = pdfPath(account, draft.pendingId);
   var item = addItem(draft, {url:"", title:title, type:"article", platform:"PDF", article:"ok",
     pdf:{path:path, name:file.name, bytes:file.size, pages:draft.pdfPages}});
@@ -2255,6 +2785,10 @@ async function submitPdf(draft, title, err){
       return;
     }
     if(!result || result.error) throw new Error("upload");
+    await cachePdfBlob(path, file, function(){
+      return sync === account && pdfCleanups.get(account) === cleanup && pdfCacheGeneration === generation;
+    });
+    if(sync !== account || pdfCleanups.get(account) !== cleanup) return;
     item.savedAt = Date.now();
     item.expiresAt = item.savedAt + LIFE*DAY;
     saveAddedItem(draft, item);
@@ -2372,7 +2906,8 @@ document.addEventListener("click", function(e){
   else if(act === "confirm-reset"){
     bootExpiredItems = null;
     demo = false; state = fresh(); closeSheet(); commit(true); toast("已清空");
-    if(sync){deleteArticles(sync); deleteChats(sync); deleteAllPdfs(sync);}
+    if(sync){deleteArticles(sync); deleteChats(sync);}
+    deleteAllPdfs(sync);
   }
   else if(act === "copy-backup"){
     var text = JSON.stringify(state);
