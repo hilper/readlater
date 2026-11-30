@@ -1922,9 +1922,24 @@ function mountCompanion(page){
     })
   };
   var top = readerEl.querySelector(".reader-top"), bottom = readerEl.querySelector(".reader-bottom");
+  var visual = window.visualViewport, followFrame = 0;
   function sizeLayer(){
-    layer.style.setProperty("--companion-top", top.offsetHeight + "px");
-    layer.style.setProperty("--companion-bottom", bottom.offsetHeight + "px");
+    // 捏合放大時，「問」按鈕和浮層跟著可見區域走、維持原本大小，不會被放大到螢幕外。
+    var scale = visual ? visual.scale : 1, zoomed = scale > 1.01;
+    layer.style.setProperty("--companion-top", zoomed ? "0px" : top.offsetHeight + "px");
+    layer.style.setProperty("--companion-bottom", zoomed ? "0px" : bottom.offsetHeight + "px");
+    layer.style.transformOrigin = zoomed ? "0 0" : "";
+    layer.style.transform = zoomed ?
+      "translate(" + visual.offsetLeft + "px," + visual.offsetTop + "px) scale(" + (1 / scale) + ")" : "";
+  }
+  function followViewport(){
+    if(followFrame) return;
+    followFrame = requestAnimationFrame(function(){followFrame = 0; sizeLayer();});
+  }
+  if(visual){
+    visual.addEventListener("resize", followViewport, {signal:signal});
+    visual.addEventListener("scroll", followViewport, {signal:signal});
+    signal.addEventListener("abort", function(){cancelAnimationFrame(followFrame);}, {once:true});
   }
   chat.resize = new ResizeObserver(sizeLayer);
   chat.resize.observe(top);
