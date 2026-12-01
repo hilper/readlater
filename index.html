@@ -1178,7 +1178,10 @@ function readerDocument(it, article, theme){
     '.byline{font-size:12px;color:var(--muted);margin:.5em 0 0}p{margin:0 0 1em}' +
     'div:not(:has(div,p,figure,ul,ol,blockquote,table,pre,h1,h2,h3,h4)){margin:0 0 1em}' +
     'a{color:inherit;text-decoration:underline}' +
-    'img{max-width:100%;height:auto}figure{margin:1em 0}blockquote{margin:1em 0;padding-left:1em;border-left:1px solid var(--line)}' +
+    'img{max-width:100%;height:auto}figure{margin:1em 0}' +
+    // 微信、X 的表情是圖片，原圖很大；縮成和文字一樣高、留在行內。
+    'img[src*="/we-emoji/"],img[src*="/icon/emotion/"],img[src*="twimg.com/emoji/"]{display:inline;height:1.25em;width:auto;vertical-align:-.25em;margin:0 .05em}' +
+    'blockquote{margin:1em 0;padding-left:1em;border-left:1px solid var(--line)}' +
     'pre,table{max-width:100%;overflow-x:auto}table{display:block}hr{border:0;border-top:1px solid var(--line);margin:1em 0}' +
     '</style></head><body><main><h1>' + esc(article.title || it.title) + '</h1><p class="byline">' +
     esc([article.byline, article.site_name].filter(Boolean).join(" · ")) + '</p><hr>' + article.content_html + '</main></body></html>';
