@@ -694,6 +694,7 @@ async function runSync(current){
       if(current !== sync || current.paused) return;
       var initial = current.initial;
       applyRemote(current, remote);
+      current.extractAfterPull = true;
       if(initial && sharedAdd) render();
       // A replacement made during this pull needs its own fresh version.
       if(current.replacement && current.replacement !== pulledForReplacement) continue;
@@ -721,7 +722,13 @@ function flush(current){
   }).finally(function(){
     current.running = null;
     current.keepalive = false;
-    if(current === sync) render();
+    if(current === sync){
+      render();
+      if(current.extractAfterPull && !current.paused){
+        current.extractAfterPull = false;
+        queueBackgroundExtract(current);
+      }
+    }
   });
   renderHead();
 }
@@ -804,6 +811,12 @@ function initSupabase(){
       setSession(null);
     }
   });
+}
+async function sessionFor(account){
+  var result = await client.auth.getSession();
+  if(result.error) throw result.error;
+  var session = result.data.session;
+  return session && session.access_token && session.user.id === account.user.id ? session : null;
 }
 function authMessage(error){
   var message = error.message || String(error);
@@ -959,6 +972,104 @@ function viewAccount(){
     '<div class="row"><button class="btn primary" type="submit"' + disabled + '>登入</button>' +
     '<button class="btn" type="submit" value="signup"' + disabled + '>註冊新帳號</button></div></form></section>';
 }
+var shortcutKeysView = null;
+function renderShortcutKeys(){
+  var section = document.getElementById("shortcut-keys"), view = shortcutKeysView;
+  if(!section) return;
+  if(!view){section.replaceChildren(); return;}
+  var disabled = view.busy ? " disabled" : "";
+  var h = '<h2>捷徑金鑰</h2><p class="lead">iPhone 捷徑用這把金鑰在背景存入，只能存入，不能讀取或刪除你的資料。</p>' +
+    '<div class="row"><button class="btn" type="button" data-act="create-shortcut-key"' + disabled + '>產生新金鑰</button></div>';
+  if(view.key){
+    h += '<p><code style="overflow-wrap:anywhere;-webkit-user-select:text;user-select:text">' + esc(view.key) + '</code></p>' +
+      '<div class="row"><button class="btn" type="button" data-act="copy-shortcut-key">複製</button></div>' +
+      '<p class="hint">這把金鑰只會顯示這一次，請現在貼到捷徑裡</p>';
+  }
+  if(view.error) h += '<p class="err" role="alert">' + esc(view.error) + '</p>';
+  if(!view.keys && view.busy) h += '<p class="hint" role="status">載入捷徑金鑰…</p>';
+  if(view.keys && !view.keys.length) h += '<p class="hint">目前沒有有效的捷徑金鑰。</p>';
+  (view.keys || []).forEach(function(key){
+    h += '<div class="note"><p>' + esc(key.label || "捷徑金鑰") + '</p><div class="meta"><span>建立 ' +
+      esc(new Date(key.created_at).toLocaleDateString("zh-TW")) + '</span><span>' +
+      (key.last_used_at ? '最後使用 ' + esc(new Date(key.last_used_at).toLocaleString("zh-TW")) : '還沒用過') +
+      '</span></div><div class="acts"><button class="btn danger" type="button" data-act="revoke-shortcut-key" data-key-id="' +
+      esc(key.id) + '"' + disabled + '>作廢</button></div></div>';
+  });
+  section.innerHTML = h;
+}
+async function readShortcutKeys(view){
+  try{
+    var result = await client.from("readlater_keys").select("id,label,created_at,last_used_at")
+      .eq("user_id", view.account.user.id).is("revoked_at", null).order("created_at", {ascending:false});
+    if(result.error) throw result.error;
+    view.keys = result.data;
+  }catch(error){view.error = "讀取捷徑金鑰失敗";}
+}
+function currentShortcutKeys(view){
+  return view && sync && shortcutKeysView === view && sync === view.account && !sync.paused && !demo && tab() === "me";
+}
+function clearShortcutKeys(){
+  if(!shortcutKeysView) return;
+  shortcutKeysView.key = "";
+  shortcutKeysView = null;
+  renderShortcutKeys();
+}
+async function openShortcutKeys(){
+  var view = shortcutKeysView = {account:sync, keys:null, key:"", busy:true, error:""};
+  renderShortcutKeys();
+  await readShortcutKeys(view);
+  view.busy = false;
+  if(currentShortcutKeys(view)) renderShortcutKeys();
+}
+async function changeShortcutKey(id){
+  var view = shortcutKeysView;
+  if(!currentShortcutKeys(view) || view.busy) return;
+  if(id && !window.confirm("要作廢這把捷徑金鑰嗎？")) return;
+  view.busy = true;
+  view.error = "";
+  renderShortcutKeys();
+  try{
+    var result;
+    if(id){
+      result = await client.from("readlater_keys").update({revoked_at:new Date().toISOString()})
+        .eq("id", id).eq("user_id", view.account.user.id).is("revoked_at", null);
+      if(result.error) throw result.error;
+      if(view.keys) view.keys = view.keys.filter(function(key){return key.id !== id;});
+      if(view.keyId === id) view.key = "";
+    }else{
+      var bytes = crypto.getRandomValues(new Uint8Array(32));
+      var key = "rl_" + btoa(String.fromCharCode.apply(null, bytes))
+        .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+      var digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key));
+      var session = await sessionFor(view.account);
+      if(!currentShortcutKeys(view)) return;
+      if(!session) throw new Error("session changed");
+      var key_hash = Array.from(new Uint8Array(digest), function(byte){return byte.toString(16).padStart(2, "0");}).join("");
+      result = await client.from("readlater_keys").insert({key_hash, label:"iPhone 捷徑"})
+        .setHeader("Authorization", "Bearer " + session.access_token).select("id").single();
+      if(result.error) throw result.error;
+      if(!currentShortcutKeys(view)) return;
+      view.key = key;
+      view.keyId = result.data.id;
+      renderShortcutKeys();
+      await readShortcutKeys(view);
+    }
+  }catch(error){view.error = id ? "作廢捷徑金鑰失敗" : "產生捷徑金鑰失敗";}
+  finally{
+    view.busy = false;
+    if(currentShortcutKeys(view)) renderShortcutKeys();
+  }
+}
+async function copyShortcutKey(){
+  var view = shortcutKeysView;
+  if(!currentShortcutKeys(view) || !view.key) return;
+  try{
+    await navigator.clipboard.writeText(view.key);
+    if(currentShortcutKeys(view)) toast("金鑰已複製");
+  }catch(error){
+    if(currentShortcutKeys(view)) toast("請長按金鑰手動複製");
+  }
+}
 function viewMe(){
   var rows = weekly(), saved = 0, read = 0;
   rows.forEach(function(r){saved += r.saved; read += r.read;});
@@ -970,6 +1081,7 @@ function viewMe(){
     ["連勝四週", "連續 4 週都有讀完", state.bestStreak >= 4]
   ];
   var h = viewAccount() + demoBanner();
+  if(sync && !sync.paused && !demo) h += '<section class="panel" id="shortcut-keys"></section>';
   if(sync) h += '<section class="panel"><h2>AI 伴讀</h2><div id="companion-usage">—</div>' +
     '<p class="hint">按 DeepSeek 尖峰價估算，實際以 DeepSeek 帳單為準。</p></section>';
   h += '<section class="panel"><span class="lead">近四週讀完率（讀完 ÷ 存入）</span><div class="big">' + rate + '<small>讀完 ' + read + ' · 存入 ' + saved + '</small></div>' +
@@ -2595,6 +2707,7 @@ function render(){
   if(startupErrorShown) return;
   if(pendingAdd && pendingAdd.form.isConnected) updatePdfPicker(pendingAdd);
   var t = tab(), it;
+  if(!currentShortcutKeys(shortcutKeysView)) clearShortcutKeys();
   var openShare = sharedAdd && !loading && sync && !sync.paused &&
     (!sync.initial || sync.shareAddTimedOut);
   if(openShare && t === "reader"){
@@ -2631,6 +2744,10 @@ function render(){
       (client ? ' <a href="#me">前往登入</a>' : '') + '</p>' + view;
   }
   document.getElementById("view").innerHTML = view;
+  if(document.getElementById("shortcut-keys")){
+    if(shortcutKeysView) renderShortcutKeys();
+    else openShortcutKeys();
+  }
   var usage = document.getElementById("companion-usage");
   if(usage) loadCompanionUsage(sync, new Date().toISOString().slice(0, 7), usage);
   document.getElementById("tabs").innerHTML = TABS.map(function(x){return '<a href="#' + x[0] + '"' + (x[0] === t ? ' aria-current="page"' : "") + '>' + x[1] + '</a>';}).join("");
@@ -2647,6 +2764,7 @@ var sheetEl = document.getElementById("sheet");
 var pendingAdd;
 var lastExtractRequestAt = null;
 var activeExtracts = new Map(), articleCleanups = new WeakMap();
+var draftExtracts = new Map(), backgroundExtractAccount = null, backgroundExtractRunning = false;
 function openSheet(html){
   if(pendingAdd){cancelPdfCheck(pendingAdd); pendingAdd = null;}
   sheetEl.innerHTML = '<div class="sheet" role="dialog" aria-modal="true">' + html + '</div>';
@@ -2730,46 +2848,58 @@ function extractForUrl(draft, url){
   draft.article = undefined;
   var sequence = ++draft.sequence;
   clearTimeout(draft.timer);
+  draftExtracts.delete(draft.pendingId);
   var title = draft.form.querySelector("#add-title");
   if(title.value === draft.autoTitle) title.value = "";
   draft.autoTitle = undefined;
   clearAutoSize(draft);
   extractStatus(draft, account && url ? "正在抓正文…" : "");
   if(!account || !url) return;
+  draftExtracts.set(draft.pendingId, sequence);
   draft.timer = setTimeout(function(){
     // Writes for the same item must finish in URL order.
     draft.request = Promise.resolve(draft.request).then(function(){
       return runExtract(draft, url, sequence, account);
+    }).finally(function(){
+      if(draftExtracts.get(draft.pendingId) === sequence) draftExtracts.delete(draft.pendingId);
     });
   }, 400);
+}
+async function fetchExtract(account, url, itemId, headers){
+  var request;
+  try{
+    lastExtractRequestAt = Date.now();
+    request = client.functions.invoke("extract", {body:{url, itemId}, headers});
+    activeExtracts.set(request, account);
+    var result = await request;
+    if(!result.error && result.data && result.data.ok === true) return result.data;
+  }catch(error){}
+  finally{activeExtracts.delete(request);}
+}
+function extractionSize(data){
+  return data && ["s", "m", "l"].includes(data.size) ? data.size : null;
+}
+function applyExtraction(it, data, size){
+  it.article = data ? "ok" : "failed";
+  if(it.status !== "active") return;
+  if(it.autoTitle === true){
+    var title = data && String(data.title || "").trim();
+    if(title) it.title = title.slice(0, 80);
+    delete it.autoTitle;
+  }
+  if(!it.manualSize && size) it.size = size;
 }
 async function runExtract(draft, url, sequence, account){
   await articleCleanups.get(account);
   var itemId = draft.pendingId;
   if(sync !== account || draft.sequence !== sequence || (!draft.form.isConnected && !find(itemId))) return;
-  var data, request;
-  try{
-    lastExtractRequestAt = Date.now();
-    request = client.functions.invoke("extract", {body:{url, itemId}});
-    activeExtracts.set(request, account);
-    var result = await request;
-    if(!result.error && result.data && result.data.ok === true) data = result.data;
-  }catch(error){}
-  finally{activeExtracts.delete(request);}
+  var data = await fetchExtract(account, url, itemId);
   if(sync !== account || draft.sequence !== sequence) return;
   draft.article = data ? "ok" : "failed";
-  var extractedSize = data && ["s", "m", "l"].includes(data.size) ? data.size : null;
+  var extractedSize = extractionSize(data);
   var it = find(itemId);
   if(it && it.url === url && (it.status === "active" || it.status === "read")){
-    it.article = draft.article;
-    if(it.status === "active"){
-      if(it.autoTitle === true){
-        var extractedTitle = data && String(data.title || "").trim();
-        if(extractedTitle) it.title = extractedTitle.slice(0, 80);
-        delete it.autoTitle;
-      }
-      if(!it.manualSize && extractedSize) it.size = extractedSize;
-    }
+    applyExtraction(it, data, extractedSize);
     commit();
   }
   if(!draft.form.isConnected) return;
@@ -2781,6 +2911,51 @@ async function runExtract(draft, url, sequence, account){
     title.value = draft.autoTitle;
   }
   setAutoSize(draft, extractedSize);
+}
+function needsBackgroundExtract(it){
+  return it.status === "active" && it.url && !it.pdf && !("article" in it) &&
+    (!pendingAdd || pendingAdd.pendingId !== it.id) && !draftExtracts.has(it.id);
+}
+function queueBackgroundExtract(account){
+  backgroundExtractAccount = account;
+  if(!backgroundExtractRunning) runBackgroundExtracts();
+}
+async function runBackgroundExtracts(){
+  backgroundExtractRunning = true;
+  try{
+    while(backgroundExtractAccount){
+      var account = backgroundExtractAccount;
+      if(sync !== account || account.paused || demo) break;
+      var it = state.items.find(needsBackgroundExtract);
+      if(!it) break;
+      var id = it.id, url = it.url;
+      // Keep results until synced so a version conflict cannot trigger another extraction.
+      var results = account.extractResults || (account.extractResults = new Map());
+      var result = results.get(id);
+      if(!result || result.url !== url){
+        await articleCleanups.get(account);
+        var session = await sessionFor(account).catch(function(){return null;});
+        if(sync !== account || account.paused) continue;
+        if(!session) break;
+        it = find(id);
+        if(!it || it.url !== url || !needsBackgroundExtract(it)) continue;
+        var data = await fetchExtract(account, url, id, {Authorization:"Bearer " + session.access_token});
+        if(sync !== account || account.paused) continue;
+        result = {url, data};
+        results.set(id, result);
+      }
+      it = find(id);
+      if(!it || it.url !== url || !needsBackgroundExtract(it)){results.delete(id); continue;}
+      applyExtraction(it, result.data, extractionSize(result.data));
+      commit();
+      await account.running;
+      if(account.base.items.some(function(item){return item.id === id && item.url === url && "article" in item;})) results.delete(id);
+      if(account === backgroundExtractAccount && account.error) break;
+    }
+  }finally{
+    backgroundExtractAccount = null;
+    backgroundExtractRunning = false;
+  }
 }
 function deleteArticles(account){
   articleCache.delete(account);
@@ -2908,7 +3083,7 @@ function addItem(draft, fields){
   var now = Date.now();
   var item = Object.assign({
     id:draft.pendingId, size:draft.form.querySelector("input[name=size]:checked").value,
-    savedAt:now, expiresAt:now + LIFE*DAY, status:"active", pos:0, posAt:0
+    savedAt:now, expiresAt:now + LIFE*DAY, status:"active", pos:0, posAt:0, source:"web"
   }, fields);
   if(draft.manualSize) item.manualSize = true;
   return item;
@@ -3074,6 +3249,9 @@ document.addEventListener("click", function(e){
   else if(act === "start"){ demo = false; state = fresh(); commit(); location.hash = "shelf"; toast("示例已清空，存入你的第一篇吧"); }
   else if(act === "open-signout") sheetSignOut();
   else if(act === "confirm-signout") signOut();
+  else if(act === "create-shortcut-key") changeShortcutKey();
+  else if(act === "revoke-shortcut-key") changeShortcutKey(el.dataset.keyId);
+  else if(act === "copy-shortcut-key") copyShortcutKey();
   else if(act === "open-import") sheetImport();
   else if(act === "open-reset") sheetReset();
   else if(act === "confirm-reset"){
@@ -3130,7 +3308,11 @@ document.addEventListener("visibilitychange", function(){
     refreshSync();
   }
 });
-window.addEventListener("pagehide", function(){flushReaderProgress(true);});
+window.addEventListener("pagehide", function(){
+  clearShortcutKeys();
+  flushReaderProgress(true);
+});
+window.addEventListener("pageshow", function(e){if(e.persisted && tab() === "me") render();});
 window.addEventListener("focus", function(){if(sync) refreshSync();});
 window.addEventListener("online", function(){if(sync) refreshSync();});
 window.addEventListener("offline", renderHead);
