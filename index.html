@@ -126,7 +126,8 @@ fieldset{border:0;margin:0;padding:0}
 #toast.show{transform:translate(-50%,0);opacity:1}
 @media (prefers-reduced-motion:reduce){#toast{transition:none}}
 .reader{position:fixed;inset:0;display:flex;flex-direction:column;background:var(--bg);z-index:5}
-#app[hidden],.reader[hidden],.reader-bar[hidden],.reader-bottom .btn[hidden]{display:none}
+#app[hidden],#head[hidden],.reader[hidden],.reader-bar[hidden],.reader-bottom .btn[hidden]{display:none}
+.extension-login a{color:inherit;text-underline-offset:3px}
 .reader-bar{display:flex;align-items:center;gap:12px;padding:8px max(16px,env(safe-area-inset-right)) 8px max(16px,env(safe-area-inset-left))}
 .reader-top{justify-content:space-between;border-bottom:1px solid var(--line);padding-top:calc(8px + env(safe-area-inset-top))}
 .reader-site{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:var(--muted)}
@@ -252,9 +253,10 @@ var LS_KEY = "readlater-shelf-v1";
 
 var SYNC_KEY = "readlater-sync-v1";
 var SHARE_ADD_KEY = "readlater-share-add", SHARE_ADD_NOTICE = "登入後會接著存入剛才分享的連結";
+var EXTENSION_ENTRY_KEY = "readlater-extension-entry";
 var state, demo = false, client = null, loading = false, sync = null;
 var authBusy = false, authError = "", authNotice = "", authEmail = "";
-var sharedAdd = "";
+var sharedAdd = "", extensionEntry = false;
 
 function esc(s){return String(s == null ? "" : s).replace(/[&<>"']/g, function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];});}
 function uid(){return Date.now().toString(36) + Math.random().toString(36).slice(2,7);}
@@ -751,9 +753,14 @@ function clearAccountData(){
   closeSheet();
   return clearedPdfCache;
 }
+function clearExtensionEntry(){
+  extensionEntry = false;
+  try{sessionStorage.removeItem(EXTENSION_ENTRY_KEY);}catch(error){}
+}
 function setSession(session){
   var user = session && session.user;
   loading = false;
+  if(user && extensionEntry) clearExtensionEntry();
   if(sync && user && sync.user.id === user.id) return;
   if(sync) clearAccountData();
   if(user){
@@ -952,9 +959,11 @@ function viewNotes(){
   if(!list.length) h += '<div class="slot">讀完第一篇後，你寫的那句話會出現在這裡。</div>';
   return h;
 }
-function viewAccount(){
+function viewAccount(extensionLogin){
   if(!client) return "";
-  var heading = '<section class="panel"><h2>帳號與同步</h2>';
+  var heading = extensionLogin
+    ? '<section class="panel extension-login"><h2>登入稍後讀網頁版</h2>'
+    : '<section class="panel"><h2>帳號與同步</h2>';
   var disabled = authBusy || loading ? " disabled" : "";
   if(sync){
     return heading + '<p class="lead" style="overflow-wrap:anywhere">已登入：' + esc(sync.user.email) + '</p>' +
@@ -962,7 +971,10 @@ function viewAccount(){
       '<p class="err" role="alert">' + esc(authError) + '</p>' +
       '<div class="row"><button class="btn" type="button" data-act="open-signout"' + disabled + '>登出</button></div></section>';
   }
-  return heading + '<p class="lead">登入後，手機和電腦會看到同一份資料。</p>' +
+  var intro = extensionLogin
+    ? "擴充程式和網頁版要各登入一次。登入後就會看到你的書架，之後不用再登入。"
+    : "登入後，手機和電腦會看到同一份資料。";
+  return heading + '<p class="lead">' + intro + '</p>' +
     (!loading && sharedAdd ? '<p class="lead" role="status">' + SHARE_ADD_NOTICE + '</p>' : '') +
     '<form id="f-auth" class="panel" style="padding:0;border:0" novalidate>' +
     '<div><label for="auth-email">Email</label><input id="auth-email" name="email" type="text" inputmode="email" autocapitalize="none" autocomplete="email" value="' + esc(authEmail) + '"' + disabled + '></div>' +
@@ -970,7 +982,10 @@ function viewAccount(){
     '<p class="lead" id="auth-notice" role="status" style="overflow-wrap:anywhere">' + esc(authNotice) + '</p>' +
     '<p class="err" id="auth-error" role="alert" style="overflow-wrap:anywhere">' + esc(authError) + '</p>' +
     '<div class="row"><button class="btn primary" type="submit"' + disabled + '>登入</button>' +
-    '<button class="btn" type="submit" value="signup"' + disabled + '>註冊新帳號</button></div></form></section>';
+    (extensionLogin ? '' : '<button class="btn" type="submit" value="signup"' + disabled + '>註冊新帳號</button>') +
+    '</div></form>' +
+    (extensionLogin ? '<p class="lead"><a href="#shelf" data-act="dismiss-extension-login">先看看示例</a></p>' : '') +
+    '</section>';
 }
 var shortcutKeysView = null;
 function renderShortcutKeys(){
@@ -2705,6 +2720,17 @@ async function requestCompanion(page, round){
 }
 function render(){
   if(startupErrorShown) return;
+  var extensionLogin = extensionEntry && client && !sync && !sharedAdd;
+  document.getElementById("head").hidden = Boolean(extensionLogin);
+  if(extensionLogin){
+    document.getElementById("app").hidden = false;
+    document.getElementById("nav").hidden = true;
+    document.getElementById("fab").hidden = true;
+    readerEl.hidden = true;
+    document.getElementById("view").innerHTML = loading ? '<p class="lead" role="status">載入中…</p>' : viewAccount(true);
+    hasRendered = true;
+    return;
+  }
   if(pendingAdd && pendingAdd.form.isConnected) updatePdfPicker(pendingAdd);
   var t = tab(), it;
   if(!currentShortcutKeys(shortcutKeysView)) clearShortcutKeys();
@@ -2734,9 +2760,9 @@ function render(){
     disposeReaderPage();
     readerEl.hidden = true;
     readerEl.replaceChildren();
-    document.getElementById("app").hidden = false;
-    document.getElementById("nav").hidden = false;
   }
+  document.getElementById("app").hidden = false;
+  document.getElementById("nav").hidden = false;
   renderHead();
   var view = t === "shelf" ? viewShelf() : t === "graveyard" ? viewGraveyard() : t === "notes" ? viewNotes() : viewMe();
   if(!loading && !sync && sharedAdd && (t !== "me" || !client)){
@@ -3246,6 +3272,12 @@ document.addEventListener("click", function(e){
   else if(act === "open-drop" && it) sheetDrop(it);
   else if(act === "confirm-drop" && it && it.status === "active"){ it.status = "dropped"; it.endedAt = Date.now(); deleteReaderData(it); closeSheet(); commit(); toast("已送進墓地"); }
   else if(act === "close") closeSheet();
+  else if(act === "dismiss-extension-login"){
+    e.preventDefault();
+    clearExtensionEntry();
+    history.replaceState(history.state, "", "#shelf");
+    render();
+  }
   else if(act === "start"){ demo = false; state = fresh(); commit(); location.hash = "shelf"; toast("示例已清空，存入你的第一篇吧"); }
   else if(act === "open-signout") sheetSignOut();
   else if(act === "confirm-signout") signOut();
@@ -3319,17 +3351,26 @@ window.addEventListener("offline", renderHead);
 
 /* ---------- boot ---------- */
 (function(){
-  var params = new URLSearchParams(location.search), add = params.get("add");
+  var params = new URLSearchParams(location.search), add = params.get("add"), from = params.get("from");
   if(add){
     sharedAdd = add.slice(0, 2000);
     try{sessionStorage.setItem(SHARE_ADD_KEY, sharedAdd);}catch(error){}
   }else{
     try{sharedAdd = sessionStorage.getItem(SHARE_ADD_KEY) || "";}catch(error){}
   }
-  if(params.has("add")){
+  if(from === "extension"){
+    extensionEntry = true;
+    try{sessionStorage.setItem(EXTENSION_ENTRY_KEY, "1");}catch(error){}
+  }else if(from === null){
+    try{extensionEntry = sessionStorage.getItem(EXTENSION_ENTRY_KEY) === "1";}catch(error){}
+  }
+  var hasAdd = params.has("add");
+  if(hasAdd || from === "extension"){
     params.delete("add");
+    if(from === "extension") params.delete("from");
     var search = params.toString();
-    history.replaceState(history.state, "", location.pathname + (search ? "?" + search : "") + (location.hash || "#shelf"));
+    var hash = location.hash || (hasAdd ? "#shelf" : "");
+    history.replaceState(history.state, "", location.pathname + (search ? "?" + search : "") + hash);
   }
   var cache = readLocal();
   if(cache && cache.started && Array.isArray(cache.items)){
