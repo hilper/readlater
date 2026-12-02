@@ -2824,12 +2824,23 @@ function sheetAdd(){
     catch(error){}
   }
 }
+function addDuplicateMessage(url){
+  if(demo || !url) return "";
+  if(state.items.some(function(it){return it.status === "active" && it.url === url;})){
+    return "這篇已經在書架上";
+  }
+  if(state.items.some(function(it){return it.status === "read" && it.url === url;})){
+    return "這篇你讀完過，不用再存";
+  }
+  return "";
+}
 function openSharedAdd(){
   var raw = sharedAdd.replace(/[\r\n]+/g, " ");
   var url = firstHttpUrl(raw);
   if(!sheetEl.hidden) closeSheet();
-  if(!demo && url && state.items.some(function(it){return it.status === "active" && it.url === url;})){
-    toast("這篇已經在書架上");
+  var duplicateMessage = addDuplicateMessage(url);
+  if(duplicateMessage){
+    toast(duplicateMessage);
   }else if(!demo && addSlotFull()){
     toast("收藏位已滿，先讀完一篇才能再存");
   }else{
@@ -3176,6 +3187,8 @@ function submitAdd(){
   if(draft.pdfFile){submitPdf(draft, document.getElementById("add-title").value.trim(), err); return;}
   var url = parseUrlField(), title = document.getElementById("add-title").value.trim();
   if(!url){err.textContent = "沒有找到連結。請貼上以 http 開頭的網址。"; return;}
+  var duplicateMessage = addDuplicateMessage(url);
+  if(duplicateMessage){err.textContent = duplicateMessage; return;}
   if(!title && !isExtracting(draft, url)){err.textContent = "請填一個標題。"; return;}
   if(demo && draft.fromShare){
     // The sample shelf has no local copy of the cloud data to use as a sync base.
