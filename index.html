@@ -104,6 +104,9 @@ nav a[aria-current="page"]{color:var(--ink);font-weight:600}
 #sheet::after{content:"";position:absolute;top:100%;left:50%;transform:translateX(-50%);width:100%;max-width:520px;height:100vh;background:var(--bg);pointer-events:none}
 #sheet[hidden]{display:none}
 html.sheet-open{overflow:hidden}
+html.sheet-typing #app,html.sheet-typing #reader,html.sheet-typing #fab,
+html.sheet-typing #nav,html.sheet-typing #reader .companion-panel{visibility:hidden}
+html.sheet-typing #sheet{background:var(--bg)}
 .sheet{background:var(--bg);width:100%;max-width:520px;border-top:1px solid var(--ink);padding:24px 28px calc(24px + env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:14px;max-height:92%;overflow-y:auto;overscroll-behavior:contain}
 .sheet h3{font-size:22px;font-weight:600;margin:0;letter-spacing:.08em}
 .sheet p{margin:0}
@@ -2789,7 +2792,7 @@ function render(){
 
 /* ---------- sheets ---------- */
 var sheetEl = document.getElementById("sheet");
-var sheetViewport, sheetFocusTimer;
+var sheetViewport, sheetFocusTimer, sheetFocusOutTimer;
 var pendingAdd;
 var lastExtractRequestAt = null;
 var activeExtracts = new Map(), articleCleanups = new WeakMap();
@@ -2816,9 +2819,22 @@ function resizeSheet(){
   fitSheet();
   revealSheetField();
 }
+function updateSheetTyping(){
+  var field = document.activeElement;
+  var typing = !sheetEl.hidden && sheetEl.contains(field) &&
+    field.matches("textarea,input:not([type=file]):not([type=radio]):not([type=checkbox])") &&
+    window.matchMedia("(pointer: coarse)").matches;
+  document.documentElement.classList.toggle("sheet-typing", typing);
+}
 sheetEl.addEventListener("focusin", function(event){
+  clearTimeout(sheetFocusOutTimer);
+  updateSheetTyping();
   clearTimeout(sheetFocusTimer);
   if(event.target.matches("input,textarea")) sheetFocusTimer = setTimeout(revealSheetField, 400);
+});
+sheetEl.addEventListener("focusout", function(){
+  clearTimeout(sheetFocusOutTimer);
+  sheetFocusOutTimer = setTimeout(updateSheetTyping, 0);
 });
 function openSheet(html){
   if(pendingAdd){cancelPdfCheck(pendingAdd); pendingAdd = null;}
@@ -2835,18 +2851,20 @@ function openSheet(html){
   sheetEl.hidden = false;
   fitSheet();
   var f = sheetEl.querySelector("input,textarea,button"); if(f) f.focus({preventScroll:true});
+  updateSheetTyping();
 }
 function closeSheet(){
   if(pendingAdd) cancelPdfCheck(pendingAdd);
   pendingAdd = null; sheetEl.hidden = true; sheetEl.innerHTML = "";
   clearTimeout(sheetFocusTimer);
+  clearTimeout(sheetFocusOutTimer);
   if(sheetViewport){
     sheetViewport.removeEventListener("resize", resizeSheet);
     sheetViewport.removeEventListener("scroll", fitSheet);
     sheetViewport = null;
   }
   sheetEl.removeAttribute("style");
-  document.documentElement.classList.remove("sheet-open");
+  document.documentElement.classList.remove("sheet-open", "sheet-typing");
 }
 function toast(msg){var t = document.getElementById("toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(toast.t); toast.t = setTimeout(function(){t.classList.remove("show");}, 2600);}
 function find(id){for(var i = 0; i < state.items.length; i++) if(state.items[i].id === id) return state.items[i]; return null;}
