@@ -102,7 +102,8 @@ nav a[aria-current="page"]{color:var(--ink);font-weight:600}
 
 #sheet{position:fixed;inset:0;background:color-mix(in srgb,#000 40%,transparent);display:flex;align-items:flex-end;justify-content:center;z-index:10}
 #sheet[hidden]{display:none}
-.sheet{background:var(--bg);width:100%;max-width:520px;border-top:1px solid var(--ink);padding:24px 28px calc(24px + env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:14px;max-height:92%;overflow-y:auto}
+html.sheet-open{overflow:hidden}
+.sheet{background:var(--bg);width:100%;max-width:520px;border-top:1px solid var(--ink);padding:24px 28px calc(24px + env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:14px;max-height:92%;overflow-y:auto;overscroll-behavior:contain}
 .sheet h3{font-size:22px;font-weight:600;margin:0;letter-spacing:.08em}
 .sheet p{margin:0}
 .sheet form{display:flex;flex-direction:column;gap:14px}
@@ -2787,19 +2788,64 @@ function render(){
 
 /* ---------- sheets ---------- */
 var sheetEl = document.getElementById("sheet");
+var sheetViewport, sheetFocusTimer;
 var pendingAdd;
 var lastExtractRequestAt = null;
 var activeExtracts = new Map(), articleCleanups = new WeakMap();
 var draftExtracts = new Map(), backgroundExtractAccount = null, backgroundExtractRunning = false;
+function fitSheet(){
+  if(sheetEl.hidden || !sheetViewport) return;
+  sheetEl.style.top = sheetViewport.offsetTop + "px";
+  sheetEl.style.height = sheetViewport.height + "px";
+  sheetEl.style.bottom = "auto";
+}
+function revealSheetField(){
+  clearTimeout(sheetFocusTimer);
+  var field = document.activeElement;
+  if(sheetEl.hidden || !sheetEl.contains(field) || !field.matches("input,textarea")) return;
+  var panel = sheetEl.firstElementChild;
+  var fieldRect = field.getBoundingClientRect();
+  var top = panel.getBoundingClientRect().top + panel.clientTop;
+  var bottom = top + panel.clientHeight;
+  // 直接調整面板的捲動位置，避免 scrollIntoView 捲動外層頁面。
+  if(fieldRect.top < top) panel.scrollTop += fieldRect.top - top;
+  else if(fieldRect.bottom > bottom) panel.scrollTop += Math.min(fieldRect.top - top, fieldRect.bottom - bottom);
+}
+function resizeSheet(){
+  fitSheet();
+  revealSheetField();
+}
+sheetEl.addEventListener("focusin", function(event){
+  clearTimeout(sheetFocusTimer);
+  if(event.target.matches("input,textarea")) sheetFocusTimer = setTimeout(revealSheetField, 400);
+});
 function openSheet(html){
   if(pendingAdd){cancelPdfCheck(pendingAdd); pendingAdd = null;}
+  clearTimeout(sheetFocusTimer);
+  if(sheetEl.hidden){
+    sheetViewport = window.visualViewport;
+    if(sheetViewport){
+      sheetViewport.addEventListener("resize", resizeSheet);
+      sheetViewport.addEventListener("scroll", fitSheet);
+    }
+  }
   sheetEl.innerHTML = '<div class="sheet" role="dialog" aria-modal="true">' + html + '</div>';
+  document.documentElement.classList.add("sheet-open");
   sheetEl.hidden = false;
-  var f = sheetEl.querySelector("input,textarea,button"); if(f) f.focus();
+  fitSheet();
+  var f = sheetEl.querySelector("input,textarea,button"); if(f) f.focus({preventScroll:true});
 }
 function closeSheet(){
   if(pendingAdd) cancelPdfCheck(pendingAdd);
   pendingAdd = null; sheetEl.hidden = true; sheetEl.innerHTML = "";
+  clearTimeout(sheetFocusTimer);
+  if(sheetViewport){
+    sheetViewport.removeEventListener("resize", resizeSheet);
+    sheetViewport.removeEventListener("scroll", fitSheet);
+    sheetViewport = null;
+  }
+  sheetEl.removeAttribute("style");
+  document.documentElement.classList.remove("sheet-open");
 }
 function toast(msg){var t = document.getElementById("toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(toast.t); toast.t = setTimeout(function(){t.classList.remove("show");}, 2600);}
 function find(id){for(var i = 0; i < state.items.length; i++) if(state.items[i].id === id) return state.items[i]; return null;}
