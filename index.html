@@ -101,6 +101,7 @@ nav a{min-height:52px;display:flex;align-items:center;justify-content:center;tex
 nav a[aria-current="page"]{color:var(--ink);font-weight:600}
 
 #sheet{position:fixed;inset:0;background:color-mix(in srgb,#000 40%,transparent);display:flex;align-items:flex-end;justify-content:center;z-index:10}
+#sheet::after{content:"";position:absolute;top:100%;left:50%;transform:translateX(-50%);width:100%;max-width:520px;height:100vh;background:var(--bg);pointer-events:none}
 #sheet[hidden]{display:none}
 html.sheet-open{overflow:hidden}
 .sheet{background:var(--bg);width:100%;max-width:520px;border-top:1px solid var(--ink);padding:24px 28px calc(24px + env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:14px;max-height:92%;overflow-y:auto;overscroll-behavior:contain}
